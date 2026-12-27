@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"fmt"
+	"image"
 	"math"
 	"strings"
 
@@ -15,27 +16,43 @@ import (
 var r32GLB []byte
 
 // modelPart holds one sub-mesh of the loaded Nissan Skyline R32 GT-R GLB,
-// tagged so wheels spin/steer, brake lights brighten, and cabin glass hides in cockpit view.
+// accurately tagged by material & node name so brake lights, turn signals,
+// headlamps, license plate texture, cabin glass, and all 4 wheels work 1:1 with r32.js!
 type modelPart struct {
-	mesh     render3d.Mesh
-	local    math3d.Mat4
-	material render3d.PBRMaterial
-	isWheel  bool
-	isFront  bool
-	wheelCtr math3d.Vec3
-	isBrake  bool
-	isGlass  bool
-	isLamp   bool
-	baseMat  render3d.PBRMaterial
-	brakeMat render3d.PBRMaterial
+	mesh       render3d.Mesh
+	local      math3d.Mat4
+	material   render3d.PBRMaterial
+	baseMat    render3d.PBRMaterial
+	brakeMat   render3d.PBRMaterial
+	isWheel    bool
+	isFront    bool
+	wheelCtr   math3d.Vec3
+	isBrake    bool
+	isGlass    bool
+	isHeadlamp bool
+	isPlate    bool
 }
 
-func loadR32Model() ([]modelPart, error) {
+type r32ModelData struct {
+	parts    []modelPart
+	plateImg image.Image
+}
+
+func loadR32Model() (*r32ModelData, error) {
 	doc, err := gltf.Load(r32GLB, nil)
 	if err != nil {
 		return nil, fmt.Errorf("load R32 GLB: %w", err)
 	}
 
+	// Decode the embedded Japanese license plate texture ("品川 33 / ぬ 32-90").
+	var plateImg image.Image
+	if len(doc.Images) > 0 {
+		if img, err := doc.DecodeImage(0); err == nil {
+			plateImg = img
+		}
+	}
+
+	// Turn the model 180° around Y so its nose points along local -Z (vehicle3d forward).
 	turn := math3d.TRS(
 		math3d.Vec3{},
 		math3d.QuatFromAxisAngle(math3d.Vec3Up(), math.Pi),
@@ -72,7 +89,7 @@ func loadR32Model() ([]modelPart, error) {
 				BaseColor: math3d.Vec3{X: 0.9, Y: 0.91, Z: 0.92},
 				Roughness: 0.32,
 			}
-			var isBrake, isGlass, isLamp bool
+			var isBrake, isGlass, isHeadlamp, isPlate bool
 			if prim.Material >= 0 && prim.Material < len(doc.Materials) {
 				gm := doc.Materials[prim.Material]
 				matName = gm.Name
@@ -86,25 +103,53 @@ func loadR32Model() ([]modelPart, error) {
 				if gm.EmissiveFactor.X > 0 || gm.EmissiveFactor.Y > 0 || gm.EmissiveFactor.Z > 0 {
 					mat.Emissive = gm.EmissiveFactor
 				}
-				if matName == "red glass" || matName == "dark red glass" {
-					isBrake = true
-				}
-				if matName == "headlamp_lens" {
-					isLamp = true
-					// Soft round daytime running light warmth.
-					mat.Emissive = math3d.Vec3{X: 0.85, Y: 0.82, Z: 0.72}
-				}
-				if matName == "cabin_glass" || gm.AlphaMode == gltf.AlphaBlend || gm.BaseColorFactor.W < 0.99 {
+
+				switch matName {
+				case "car paint":
+					// Crisp Nissan 326 Crystal White with clearcoat-like gloss.
+					mat.BaseColor = math3d.Vec3{X: 0.86, Y: 0.875, Z: 0.89}
+					mat.Roughness = 0.22
+					mat.Metallic = 0.08
+				case "cabin_glass":
 					isGlass = true
-					mat.BaseColor = math3d.Vec3{X: 0.06, Y: 0.1, Z: 0.14}
+					mat.BaseColor = math3d.Vec3{X: 0.05, Y: 0.08, Z: 0.11}
+					mat.Roughness = 0.06
+					mat.Metallic = 0.22
+				case "red glass":
+					isBrake = true
+					// Rich ruby tail light normally (visible even when not braking!).
+					mat.BaseColor = math3d.Vec3{X: 0.68, Y: 0.014, Z: 0.014}
+					mat.Emissive = math3d.Vec3{X: 0.22, Y: 0.005, Z: 0.005}
+					mat.Roughness = 0.14
+				case "dark red glass":
+					isBrake = true
+					mat.BaseColor = math3d.Vec3{X: 0.42, Y: 0.009, Z: 0.009}
+					mat.Emissive = math3d.Vec3{X: 0.14, Y: 0.003, Z: 0.003}
+					mat.Roughness = 0.16
+				case "orange glass":
+					mat.BaseColor = math3d.Vec3{X: 0.88, Y: 0.24, Z: 0.01}
+					mat.Emissive = math3d.Vec3{X: 0.08, Y: 0.02, Z: 0.0}
+					mat.Roughness = 0.18
+				case "headlamp_lens":
+					isHeadlamp = true
+					mat.BaseColor = math3d.Vec3{X: 0.88, Y: 0.93, Z: 0.98}
+					mat.Emissive = math3d.Vec3{X: 0.65, Y: 0.62, Z: 0.54}
 					mat.Roughness = 0.08
-					mat.Metallic = 0.25
+				case "numberplate.001":
+					isPlate = true
+					mat.BaseColor = math3d.Vec3{X: 0.94, Y: 0.94, Z: 0.92}
+					mat.Roughness = 0.45
 				}
 			}
+
+			// Exact r32.js:51-53 glowing brake light materials!
 			brakeMat := mat
-			if isBrake {
-				brakeMat.Emissive = math3d.Vec3{X: 2.8, Y: 0.08, Z: 0.02}
-				brakeMat.BaseColor = math3d.Vec3{X: 1.0, Y: 0.18, Z: 0.12}
+			if matName == "red glass" {
+				brakeMat.BaseColor = math3d.Vec3{X: 1.0, Y: 0.16, Z: 0.08}
+				brakeMat.Emissive = math3d.Vec3{X: 3.6, Y: 0.24, Z: 0.08}
+			} else if matName == "dark red glass" {
+				brakeMat.BaseColor = math3d.Vec3{X: 1.0, Y: 0.05, Z: 0.02}
+				brakeMat.Emissive = math3d.Vec3{X: 4.0, Y: 0.08, Z: 0.03}
 			}
 
 			norms := prim.Normals
@@ -125,16 +170,17 @@ func loadR32Model() ([]modelPart, error) {
 					UVs:       uvs,
 					Indices:   prim.Indices,
 				},
-				local:    m,
-				material: mat,
-				baseMat:  mat,
-				brakeMat: brakeMat,
-				isWheel:  isWheel,
-				isFront:  isFront,
-				wheelCtr: ctr,
-				isBrake:  isBrake,
-				isGlass:  isGlass,
-				isLamp:   isLamp,
+				local:      m,
+				material:   mat,
+				baseMat:    mat,
+				brakeMat:   brakeMat,
+				isWheel:    isWheel,
+				isFront:    isFront,
+				wheelCtr:   ctr,
+				isBrake:    isBrake,
+				isGlass:    isGlass,
+				isHeadlamp: isHeadlamp,
+				isPlate:    isPlate,
 			})
 		}
 	}
@@ -150,5 +196,5 @@ func loadR32Model() ([]modelPart, error) {
 		parts[i].local = groundShift.Mul(parts[i].local)
 		parts[i].wheelCtr = groundShift.TransformPoint(parts[i].wheelCtr)
 	}
-	return parts, nil
+	return &r32ModelData{parts: parts, plateImg: plateImg}, nil
 }

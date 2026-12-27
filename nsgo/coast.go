@@ -1,6 +1,8 @@
 package main
 
 import (
+	"image"
+	"image/color"
 	"math"
 
 	"github.com/nsgo-dev/nsgo-game/pkg/math3d"
@@ -8,13 +10,16 @@ import (
 	"github.com/nsgo-dev/nsgo-game/pkg/render3d"
 )
 
-// coastWorld holds the batched Côte d’Azur geometry, sky sphere, sea plane,
-// shadow-caster geometry (trees/gallery/buildings), and exact physics road collider.
+// coastWorld holds the batched Côte d’Azur terrain/landmarks, instanced vegetation & meadows,
+// sky sphere, sea plane, shadow-caster geometry, surface noise texture, and physics road collider.
 type coastWorld struct {
 	mesh       render3d.ColoredMesh
 	shadowMesh render3d.Mesh
 	skyMesh    render3d.Mesh
 	seaMesh    render3d.Mesh
+	veg        *vegetationData
+	meadow     *meadowData
+	grainImg   *image.NRGBA
 	collider   *physics3d.TriMeshCollider
 }
 
@@ -73,25 +78,6 @@ func (cb *colorBuilder) triKind(a, b, c math3d.Vec3, col math3d.Vec4, kind float
 	cb.norm = append(cb.norm, n, n, n)
 	cb.uv = append(cb.uv, uvA, uvB, uvC)
 	cb.col = append(cb.col, col, col, col)
-	cb.idx = append(cb.idx, base, base+1, base+2)
-	if castShadow {
-		sb := uint32(len(cb.sPos))
-		cb.sPos = append(cb.sPos, a, b, c)
-		cb.sIdx = append(cb.sIdx, sb, sb+1, sb+2)
-	}
-}
-
-func (cb *colorBuilder) triGrad(a, b, c math3d.Vec3, ca, cbCol, cc math3d.Vec4, kind float32, castShadow bool) {
-	n := b.Sub(a).Cross(c.Sub(a)).Norm()
-	if n.LenSq() < 1e-6 {
-		n = math3d.Vec3Up()
-	}
-	u := math3d.Vec2{Y: kind}
-	base := uint32(len(cb.pos))
-	cb.pos = append(cb.pos, a, b, c)
-	cb.norm = append(cb.norm, n, n, n)
-	cb.uv = append(cb.uv, u, u, u)
-	cb.col = append(cb.col, ca, cbCol, cc)
 	cb.idx = append(cb.idx, base, base+1, base+2)
 	if castShadow {
 		sb := uint32(len(cb.sPos))
@@ -185,8 +171,15 @@ func (cb *colorBuilder) pyramid(baseCenter math3d.Vec3, radius, height float32, 
 	}
 }
 
-func (cb *colorBuilder) build() (render3d.ColoredMesh, render3d.Mesh) {
-	sNorm := make([]math3d.Vec3, len(cb.sPos))
+func (cb *colorBuilder) buildWithExtraShadows(extraVerts []math3d.Vec3, extraIdx []uint32) (render3d.ColoredMesh, render3d.Mesh) {
+	base := uint32(len(cb.sPos))
+	sPos := append(cb.sPos, extraVerts...)
+	sIdx := make([]uint32, len(cb.sIdx), len(cb.sIdx)+len(extraIdx))
+	copy(sIdx, cb.sIdx)
+	for _, idx := range extraIdx {
+		sIdx = append(sIdx, base+idx)
+	}
+	sNorm := make([]math3d.Vec3, len(sPos))
 	for i := range sNorm {
 		sNorm[i] = math3d.Vec3Up()
 	}
@@ -197,10 +190,24 @@ func (cb *colorBuilder) build() (render3d.ColoredMesh, render3d.Mesh) {
 			Colors:    cb.col,
 			Indices:   cb.idx,
 		}, render3d.Mesh{
-			Positions: cb.sPos,
+			Positions: sPos,
 			Normals:   sNorm,
-			Indices:   cb.sIdx,
+			Indices:   sIdx,
 		}
+}
+
+func buildSurfaceGrainTexture() *image.NRGBA {
+	const sz = 512
+	img := image.NewNRGBA(image.Rect(0, 0, sz, sz))
+	var seed uint32 = 824
+	for y := 0; y < sz; y++ {
+		for x := 0; x < sz; x++ {
+			seed = seed*1664525 + 1013904223
+			v := byte(seed >> 24)
+			img.SetNRGBA(x, y, color.NRGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+	return img
 }
 
 func buildSkySphereMesh() render3d.Mesh {
@@ -230,7 +237,6 @@ func buildSkySphereMesh() render3d.Mesh {
 			b := a + 1
 			c := a + stride
 			d := c + 1
-			// Inward facing so sky renders from inside.
 			idx = append(idx, a, b, d, d, c, a)
 		}
 	}
@@ -262,15 +268,18 @@ func (r *lcg) pick(a []uint32) uint32 {
 }
 
 // buildCoast faithfully reproduces coast.js + vegetation.js + meadow.js landmarks,
-// road ribbon, cliffs, pine forest, gallery, freighter at (217, -149), terraced fishing
-// village + bell tower, lavender fields, cape lighthouse, sailboats, and back-slopes.
+// road ribbon, cliffs, instanced painterly pine/cypress forest, instanced wildflowers,
+// gallery, freighter at (217, -149), terraced fishing village + bell tower, lavender
+// fields, cape lighthouse, sailboats, and back-slopes.
 func buildCoast() *coastWorld {
 	var cb colorBuilder
 	var colVerts []physics3d.Vec3
 	var colIdx []uint32
 	rng := lcg{s: 993}
+	veg := newVegetationData()
+	mead := newMeadowData()
 
-	const step = 4.0
+	const step = 2.0
 	const roadHalf = 5.0
 	const shoulderHalf = 11.0
 
@@ -291,75 +300,6 @@ func buildCoast() *coastWorld {
 		cb.quadKind(p(s0, left), p(s0, right), p(s1, right), p(s1, left), col, kind, false)
 	}
 
-	// Painterly tree builders (kind = 4 triggers canopy.js-inspired watercolor shading).
-	addFir := func(x, y, z, h float32) {
-		trunk := hexCol(0x634b3d, 1.0)
-		tint := hexCol(0xb4dde8, 1.0)
-		w := h * float32(0.76+rng.next()*0.44)
-		cb.boxKind(math3d.Vec3{X: x, Y: y + h*0.42, Z: z}, math3d.Vec3{X: 0.34 + h*0.015, Y: h * 0.84, Z: 0.34 + h*0.015}, trunk, 0, true)
-		for i := 0; i < 9; i++ {
-			t := float32(i) / 8.0
-			ang := float64(i)*2.4 + rng.next()*0.33
-			r := (0.26 - 0.18*t) * w
-			bx := x + float32(math.Sin(ang))*r*0.36
-			bz := z + float32(math.Cos(ang))*r*0.36
-			by := y + h*(0.24+0.68*t)
-			cb.blob(math3d.Vec3{X: bx, Y: by, Z: bz}, math3d.Vec3{X: r * 1.05, Y: h * (0.11 - 0.03*t), Z: r * 1.05}, tint, 4, ang, true)
-		}
-		cb.blob(math3d.Vec3{X: x, Y: y + h*0.95, Z: z}, math3d.Vec3{X: w * 0.06, Y: h * 0.11, Z: w * 0.06}, tint, 4, 1.0, true)
-	}
-
-	addCypress := func(x, y, z, h float32) {
-		tint := hexCol(0xb0d3dc, 1.0)
-		cb.boxKind(math3d.Vec3{X: x, Y: y + h*0.18, Z: z}, math3d.Vec3{X: 0.28, Y: h * 0.36, Z: 0.28}, hexCol(0x5b4437, 1), 0, true)
-		for i := 0; i < 6; i++ {
-			t := float32(i) / 5.0
-			r := (0.095 - 0.055*t*t) * h
-			cb.blob(math3d.Vec3{X: x, Y: y + h*(0.22+0.70*t), Z: z}, math3d.Vec3{X: r, Y: h * 0.16, Z: r}, tint, 4, float64(i)*1.9, true)
-		}
-	}
-
-	addBroadPine := func(x, y, z, h float32) {
-		tintHex := uint32(0xe0e6bf)
-		if rng.next() > 0.5 {
-			tintHex = 0xfff8be
-		}
-		tint := hexCol(tintHex, 1.0)
-		w := h * float32(0.82+rng.next()*0.40)
-		cb.boxKind(math3d.Vec3{X: x, Y: y + h*0.34, Z: z}, math3d.Vec3{X: 0.32 + h*0.012, Y: h * 0.68, Z: 0.32 + h*0.012}, hexCol(0x695144, 1), 0, true)
-		for i := 0; i < 6; i++ {
-			a := float64(i) * 2.4
-			r := (0.20 + float32(rng.next())*0.08) * w
-			bx := x + float32(math.Sin(a))*r
-			bz := z + float32(math.Cos(a))*r
-			by := y + h*(0.58+float32(i)*0.045)
-			cb.blob(math3d.Vec3{X: bx, Y: by, Z: bz}, math3d.Vec3{X: r * 0.92, Y: h * 0.12, Z: r * 0.92}, tint, 4, a, true)
-		}
-	}
-
-	addMeadowTuft := func(x, y, z float32, flower bool) {
-		root := hexCol(0x54742c, 1.0)
-		tip := hexCol(0xcbe053, 1.0)
-		if rng.next() > 0.6 {
-			tip = hexCol(0x88b542, 1.0)
-		}
-		for b := 0; b < 4; b++ {
-			a := rng.next() * math.Pi * 2
-			dx := float32(math.Cos(a)) * 0.12
-			dz := float32(math.Sin(a)) * 0.12
-			h := float32(0.24 + rng.next()*0.36)
-			p0 := math3d.Vec3{X: x - dx, Y: y - 0.05, Z: z - dz}
-			p1 := math3d.Vec3{X: x + dx, Y: y - 0.05, Z: z + dz}
-			p2 := math3d.Vec3{X: x + (float32(rng.next())-0.5)*0.22, Y: y + h, Z: z + (float32(rng.next())-0.5)*0.22}
-			cb.triGrad(p0, p1, p2, root, root, tip, 0, false)
-		}
-		if flower {
-			fh := float32(0.42 + rng.next()*0.22)
-			cb.boxKind(math3d.Vec3{X: x, Y: y + fh, Z: z}, math3d.Vec3{X: 0.25, Y: 0.11, Z: 0.25}, hexCol(0xffdf38, 1.0), 0, false)
-		}
-	}
-
-	// Build continuous cross-sections + road + guardrails + physics collider.
 	type slopeRow struct {
 		s    float64
 		land float64
@@ -378,23 +318,24 @@ func buildCoast() *coastWorld {
 		if s < routeEnd+600 {
 			strip(s, s+step, -roadHalf, roadHalf, 0, hexCol(0x646a72, float32(0.98+0.025*rng.next())), 1)
 			markCol := hexCol(0xffefd4, 1.0)
-			strip(s, s+step, -4.48, -4.36, 0.026, markCol, 0)
-			strip(s, s+step, 4.36, 4.48, 0.026, markCol, 0)
-			if int(math.Round(s))%12 == 0 {
-				strip(s, s+step, -0.075, 0.075, 0.028, markCol, 0)
+			strip(s, s+step, -4.48, -4.36, 0.024, markCol, 0)
+			strip(s, s+step, 4.36, 4.48, 0.024, markCol, 0)
+			if int(math.Round(s))%6 == 0 {
+				strip(s, s+step, -0.075, 0.075, 0.026, markCol, 0)
 			}
 
-			// Exact physics ribbon.
-			p := func(ss, k float64) math3d.Vec3 {
-				return math3d.Vec3{X: float32(routeX(ss) + k), Y: float32(routeY(ss)), Z: float32(-ss)}
+			// Exact physics ribbon every 4 m to keep BVH lean and smooth.
+			if int(math.Round(s))%4 == 0 {
+				p := func(ss, k float64) math3d.Vec3 {
+					return math3d.Vec3{X: float32(routeX(ss) + k), Y: float32(routeY(ss)), Z: float32(-ss)}
+				}
+				a, b := p(s, -shoulderHalf), p(s, shoulderHalf)
+				c, d := p(s+4, shoulderHalf), p(s+4, -shoulderHalf)
+				addRoadTri(a, b, c)
+				addRoadTri(c, d, a)
 			}
-			a, b := p(s, -shoulderHalf), p(s, shoulderHalf)
-			c, d := p(s+step, shoulderHalf), p(s+step, -shoulderHalf)
-			addRoadTri(a, b, c)
-			addRoadTri(c, d, a)
 
-			// Coastal guardrails & stone parapets matching coast.js:55-68.
-			m := s + step*0.5
+			m := s + 1
 			if m > -310 && m < 244 {
 				rail := func(ss, h float64) math3d.Vec3 {
 					return math3d.Vec3{X: float32(routeX(ss) + 4.92), Y: float32(routeY(ss) + h), Z: float32(-ss)}
@@ -405,7 +346,7 @@ func buildCoast() *coastWorld {
 				}{{0.39, 0x686675}, {0.53, 0xc5beb3}, {0.67, 0x878797}} {
 					cb.quadKind(rail(s, rc.h), rail(s+step, rc.h), rail(s+step, rc.h+0.14), rail(s, rc.h+0.14), hexCol(rc.col, 1), 0, false)
 				}
-				if int(math.Round(s))%8 == 0 {
+				if int(math.Round(s))%4 == 0 {
 					cb.boxKind(math3d.Vec3{X: float32(rx + 5), Y: float32(ry + 0.4), Z: float32(z)}, math3d.Vec3{X: 0.16, Y: 0.8, Z: 0.14}, hexCol(0x4b505b, 1), 0, false)
 				}
 			} else if routeBay(m) < 0.98 && routeInland(m) < 0.6 {
@@ -416,14 +357,13 @@ func buildCoast() *coastWorld {
 					cb.quadKind(edge(s, k, -0.1), edge(s+step, k, -0.1), edge(s+step, k, 0.72), edge(s, k, 0.72), hexCol(0xd7b994, 1), 3, false)
 				}
 				strip(s, s+step, 4.84, 5.45, 0.72, hexCol(0xf5debc, 1), 3)
-				if int(math.Round(s))%12 == 0 {
+				if int(math.Round(s))%10 == 0 {
 					cb.boxKind(math3d.Vec3{X: float32(rx + 4.9), Y: float32(ry + 0.98), Z: float32(z)}, math3d.Vec3{X: 0.18, Y: 0.54, Z: 0.2}, hexCol(0xeee5da, 1), 3, false)
 				}
-			} else if int(math.Round(s))%8 == 0 && routeInland(m) < 0.6 {
+			} else if int(math.Round(s))%6 == 0 && routeInland(m) < 0.6 {
 				cb.boxKind(math3d.Vec3{X: float32(rx + 5), Y: float32(ry + 0.42), Z: float32(z)}, math3d.Vec3{X: 0.21, Y: 0.86, Z: 0.21}, hexCol(0x293947, 1), 0, false)
 			}
 
-			// Roadside cliff rock formations matching coast.js:69-73.
 			if int(math.Round(s))%8 == 0 && routeBay(m) < 0.82 {
 				h := float32((1-routeBay(m))*rng.next()*11 + 2)
 				col := hexCol(rng.pick([]uint32{0x93908b, 0xa5a499, 0xbdb6a4}), 1)
@@ -474,7 +414,7 @@ func buildCoast() *coastWorld {
 			}
 			for i := 0; i < 13; i++ {
 				if i == 6 {
-					continue // Covered by asphalt road strip.
+					continue
 				}
 				kind := float32(0)
 				if (i == 4 || i == 8) && land < 0.5 {
@@ -482,23 +422,20 @@ func buildCoast() *coastWorld {
 				}
 				cb.quadKind(prev.pts[i], prev.pts[i+1], row.pts[i+1], row.pts[i], hexCol(palette[i], float32(0.98+0.025*rng.next())), kind, false)
 			}
-			// Lush grass tufts & yellow wildflowers on sunlit inland banks (meadow.js).
+			// Exact meadow.js instanced grass + yellow wildflowers!
 			if hill > 0.65 {
-				for _, idx := range []int{4, 5, 7, 8} {
-					a, b, c, d := prev.pts[idx], prev.pts[idx+1], row.pts[idx+1], row.pts[idx]
-					for k := 0; k < 2; k++ {
-						u := float32(0.15 + 0.70*rng.next())
-						v := float32(rng.next())
-						pt := a.Lerp(b, u).Lerp(d.Lerp(c, u), v)
-						addMeadowTuft(pt.X, pt.Y, pt.Z, rng.next() < 0.35)
+				for _, stripIdx := range []int{4, 5, 7, 8, 9} {
+					cnt := 5
+					if stripIdx == 9 {
+						cnt = 4
 					}
+					mead.bank(&rng, prev.pts[stripIdx], prev.pts[stripIdx+1], row.pts[stripIdx+1], row.pts[stripIdx], cnt, stripIdx)
 				}
 			}
 		}
 		slopes = append(slopes, row)
 	}
 
-	// Ground height query matching coast.js:104-114.
 	groundHeight := func(east, s float64) float32 {
 		idx := int(math.Floor((s - slopes[0].s) / step))
 		if idx < 0 {
@@ -522,9 +459,14 @@ func buildCoast() *coastWorld {
 		return y0 + (float32(east)-x0)*(y1-y0)/(x1-x0)
 	}
 
-	// Exact tree placement from coast.js:115-144 (dense pine forest at start!).
+	// Exact coast.js:115-144 tree placement into instanced vegetationData!
 	placeTree := func(a, z, h float64) {
 		tall := rng.next() < 0.43
+		if !tall {
+			for i := 0; i < 10; i++ {
+				rng.next()
+			}
+		}
 		if z > 2008 && z < 2302 && a > routeX(-z)-16 {
 			return
 		}
@@ -544,20 +486,16 @@ func buildCoast() *coastWorld {
 			if offset > 14 && math.Sin(z*0.18) > 0.52 {
 				return
 			}
-			addFir(float32(a), b, float32(z), float32(h))
+			veg.addTree(&rng, a, float64(b), z, h, true, true)
 			return
 		}
-		if tall {
-			addCypress(float32(a), b, float32(z), float32(h))
-		} else {
-			addBroadPine(float32(a), b, float32(z), float32(h))
-		}
+		veg.addTree(&rng, a, float64(b), z, h, tall, false)
 	}
 
-	for s := routeStart - 120; s < routeEnd+430; s += 8 {
+	for s := routeStart - 120; s < routeEnd+430; s += 4 {
 		a := routeX(s)
-		if routeBay(s) < 0.7 && rng.next() < 0.72 {
-			placeTree(a-8-rng.next()*2, -s, 6+rng.next()*8)
+		if routeBay(s) < 0.7 && rng.next() < 0.68 {
+			placeTree(a-8-rng.next()*2, -s, 5+rng.next()*8)
 		}
 		if s < -2480 {
 			placeTree(a+8+rng.next()*2, -s, 10+rng.next()*9)
@@ -566,17 +504,19 @@ func buildCoast() *coastWorld {
 				placeTree(a-7.5, -s, 14+rng.next()*6)
 			}
 		}
-		if routeInland(s) < 0.1 && routeBay(s) < 0.6 && rng.next() < 0.18 {
+		if routeInland(s) < 0.1 && routeBay(s) < 0.6 && rng.next() < 0.12 {
 			off := 6.0
 			if s > -310 && s < 245 {
 				off = -12.0
 			}
 			placeTree(a+off, -s, 6+rng.next()*5)
 		}
-		placeTree(a-26-rng.next()*18, -s-rng.next()*5, 9+rng.next()*12)
+		for i := 0; i < 2; i++ {
+			placeTree(a-28-rng.next()*19, -s-rng.next()*5, 8+rng.next()*13)
+		}
 	}
 
-	// Exact Mediterranean villas + shutters + balconies + awnings (coast.js:145-196).
+	// Exact Mediterranean villas + shutters + balconies + awnings (coast.js:145-202).
 	addVilla := func(a, b, z, w, h, d float32) {
 		wall := hexCol(rng.pick([]uint32{0xf3cd98, 0xf7dbb3, 0xffefce, 0xe19a74, 0xf2b46d}), 1)
 		trim := hexCol(rng.pick([]uint32{0x356364, 0x517867, 0x704e43}), 1)
@@ -596,7 +536,6 @@ func buildCoast() *coastWorld {
 				}
 			}
 		}
-		// Striped storefront awning.
 		awningHex := uint32(0xb83928)
 		if math.Sin(float64(z)) > 0.2 {
 			awningHex = 0x326358
@@ -613,7 +552,6 @@ func buildCoast() *coastWorld {
 	for _, s := range []float64{-3130, -3106, -1870, -1164, -796, -780, 66, 89, 188, 620, 635, 894, 920, 931, 1240, 1760, 2490, 2505, 3490, 3510, 4120} {
 		addVilla(float32(routeX(s)-16), float32(routeY(s)+4), float32(-s), 10, 9, 10)
 	}
-	// Village bell tower (coast.js:203-210).
 	towerX := float32(routeX(394) - 27)
 	cb.boxKind(math3d.Vec3{X: towerX, Y: 21, Z: -394}, math3d.Vec3{X: 5, Y: 36, Z: 5}, hexCol(0xffda9c, 1), 0, true)
 	cb.boxKind(math3d.Vec3{X: towerX, Y: 39, Z: -394}, math3d.Vec3{X: 5.8, Y: 0.6, Z: 5.8}, hexCol(0xffe6b7, 1), 0, false)
@@ -703,22 +641,21 @@ func buildCoast() *coastWorld {
 	deck(white, 0, 23, 39, 5, 0.38, 0.4, 0)
 	deck(navy, 0, 19.75, 47, 0.16, 0.16, 20.6, 0.714)
 	deck(navy, 0, 17.5, 27, 0.16, 0.16, 30, -0.62)
-	// Harbor launch alongside freighter.
 	deck(0xbf4023, -17, 0.65, -33, 3.5, 1.6, 12, 0)
 	deck(white, -17, 1.55, -33, 3.6, 0.3, 12, 0)
 	deck(white, -17, 2.48, -32, 3, 2, 5, 0)
 	deck(navy, -17, 2.85, -32, 3.05, 0.87, 5.1, 0)
 
-	// Open-sided mountain gallery (-2290..-2020, coast.js:259-277).
-	for s := -2290.0; s < -2020.0; s += 4.0 {
-		strip(s, s+4, -7, 7, 7.5, hexCol(0x927055, 1), 3)
-		strip(s, s+4, -7, 7, 8.1, hexCol(0xe2c39e, 1), 3)
+	// Open-sided mountain gallery (-2290..-2020).
+	for s := -2290.0; s < -2020.0; s += 2.0 {
+		strip(s, s+2, -7, 7, 7.5, hexCol(0x927055, 1), 3)
+		strip(s, s+2, -7, 7, 8.1, hexCol(0xe2c39e, 1), 3)
 		for _, j := range []float64{-1, 1} {
 			p := func(ss, h float64) math3d.Vec3 {
 				return math3d.Vec3{X: float32(routeX(ss) + j*7), Y: float32(routeY(ss) + h), Z: float32(-ss)}
 			}
-			cb.quadKind(p(s, 7.5), p(s+4, 7.5), p(s+4, 8.1), p(s, 8.1), hexCol(0xb69272, 1), 3, true)
-			if int(math.Round(s))%12 == 0 {
+			cb.quadKind(p(s, 7.5), p(s+2, 7.5), p(s+2, 8.1), p(s, 8.1), hexCol(0xb69272, 1), 3, true)
+			if int(math.Round(s))%10 == 0 {
 				px, py, pz := float32(routeX(s)+j*6.05), float32(routeY(s)), float32(-s)
 				cb.boxKind(math3d.Vec3{X: px, Y: py + 3.65, Z: pz}, math3d.Vec3{X: 1, Y: 7.8, Z: 1.2}, hexCol(0xe7c59a, 1), 3, true)
 				cb.boxKind(math3d.Vec3{X: px, Y: py + 0.46, Z: pz}, math3d.Vec3{X: 1.28, Y: 1.16, Z: 1.53}, hexCol(0xb79876, 1), 3, false)
@@ -732,22 +669,22 @@ func buildCoast() *coastWorld {
 		}
 	}
 
-	// Rows of lavender & cypress windbreak (1260..1860, coast.js:279-285).
-	for s := 1260.0; s < 1860.0; s += 6.0 {
-		for i := 0; i < 8; i++ {
-			k := 9.0 + float64(i)*3.0
+	// Lavender rows + cypress windbreak (1260..1860).
+	for s := 1260.0; s < 1860.0; s += 4.0 {
+		for i := 0; i < 10; i++ {
+			k := 9.0 + float64(i)*2.6
 			colHex := uint32(0x795392)
 			if i%2 == 1 {
 				colHex = 0x95649a
 			}
-			cb.boxKind(math3d.Vec3{X: float32(routeX(s) + k), Y: float32(routeY(s) + 0.55), Z: float32(-s)}, math3d.Vec3{X: 1.9, Y: 1.2, Z: 5.2}, hexCol(colHex, 1), 0, false)
+			cb.boxKind(math3d.Vec3{X: float32(routeX(s) + k), Y: float32(routeY(s) + 0.55), Z: float32(-s)}, math3d.Vec3{X: 1.85, Y: 1.3, Z: 3.5}, hexCol(colHex, 1), 0, false)
 		}
 		if int(math.Round(s))%18 == 0 {
-			addCypress(float32(routeX(s)+36), groundHeight(routeX(s)+36, s), float32(-s), 13)
+			veg.addTree(&rng, routeX(s)+36, float64(groundHeight(routeX(s)+36, s)), -s, 13, true, false)
 		}
 	}
 
-	// Cape Lighthouse at s = 3270 (coast.js:286-292).
+	// Cape Lighthouse at s = 3270.
 	headX := float32(routeX(3270) + 58)
 	cb.blob(math3d.Vec3{X: headX, Y: -4, Z: -3270}, math3d.Vec3{X: 28, Y: 13, Z: 32}, hexCol(0xb89b78, 1), 2, 0.5, false)
 	for i := 0; i < 5; i++ {
@@ -762,14 +699,14 @@ func buildCoast() *coastWorld {
 	cb.boxKind(math3d.Vec3{X: headX, Y: 35, Z: -3270}, math3d.Vec3{X: 5, Y: 4, Z: 5}, hexCol(0xffce65, 1), 0, false)
 	cb.pyramid(math3d.Vec3{X: headX, Y: 37, Z: -3270}, 4.5, 4, 6, hexCol(vermilion, 1), 0, true)
 
-	// Harbour piers, 132 lateen sailboats, distant headlands, shrubs (coast.js:293-315).
+	// Harbour piers, 132 lateen sailboats, distant headlands, instanced shrubs.
 	for _, s := range []float64{370, 414, 446} {
 		cb.boxKind(math3d.Vec3{X: float32(routeX(s) + 32), Y: 1, Z: float32(-s)}, math3d.Vec3{X: 45, Y: 0.55, Z: 3}, hexCol(0x977357, 1), 0, false)
 		for i := 0; i < 9; i++ {
 			cb.boxKind(math3d.Vec3{X: float32(routeX(s) + 14 + float64(i)*5), Y: 0.5, Z: float32(-s)}, math3d.Vec3{X: 0.46, Y: 3, Z: 0.46}, hexCol(0x644e43, 1), 0, false)
 		}
 	}
-	for i := 0; i < 96; i++ {
+	for i := 0; i < 132; i++ {
 		s := -2200 + rng.next()*6840
 		a := 185 + rng.next()*380
 		if i < 16 {
@@ -783,23 +720,22 @@ func buildCoast() *coastWorld {
 		cb.triKind(math3d.Vec3{X: ax, Y: h, Z: z}, math3d.Vec3{X: ax, Y: 1.6, Z: z}, math3d.Vec3{X: ax, Y: 2, Z: z + 4}, hexCol(0xfff2d4, 1), 0, false)
 		cb.triKind(math3d.Vec3{X: ax, Y: h * 0.81, Z: z - 0.3}, math3d.Vec3{X: ax, Y: 1.55, Z: z - 0.3}, math3d.Vec3{X: ax, Y: 1.7, Z: z - 3.6}, hexCol(0xffdfa8, 1), 0, false)
 	}
-	for i := 0; i < 32; i++ {
+	for i := 0; i < 50; i++ {
 		cb.blob(math3d.Vec3{X: float32(rng.next()*600 - 170), Y: -27, Z: float32(-routeEnd - 420 - rng.next()*220)},
 			math3d.Vec3{X: 110, Y: float32(40 + rng.next()*95), Z: 105}, hexCol(0x64657b, 1), 0, float64(i), false)
 	}
-	// Roadside shrubs transitioning rock to road.
-	for i := 0; i < 1200; i++ {
+	for i := 0; i < 3200; i++ {
 		s := routeStart + rng.next()*(routeEnd-routeStart+200)
 		if routeBay(s) > 0.8 || (s < -2480 && math.Sin(s*0.76) > 0.1) {
 			continue
 		}
 		k := rng.next()
-		col := hexCol(rng.pick([]uint32{0xbcc6a5, 0xddd6a6, 0xadbf8b, 0xcfe3a1}), 1)
-		cb.blob(math3d.Vec3{X: float32(routeX(s) - 6.5 - k*2), Y: float32(routeY(s) + k*0.5 + 0.4), Z: float32(-s)},
-			math3d.Vec3{X: float32(0.8 + rng.next()*0.9), Y: float32(0.6 + rng.next()*0.9), Z: float32(1.0 + rng.next()*1.0)}, col, 4, rng.next()*6, false)
+		veg.addShrub(rng.pick([]uint32{0xbcc6a5, 0xddd6a6, 0xadbf8b, 0xcfe3a1}),
+			routeX(s)-6.5-k*2, routeY(s)+k*0.5, -s,
+			1+rng.next()*1.8, 1+rng.next()*2, 2+rng.next()*2, rng.next()*6)
 	}
 
-	// Continuous mountain back-slopes ending under water (coast.js:317-345).
+	// Continuous mountain back-slopes ending under water.
 	const backCols = 11
 	backCol := hexCol(0x477764, 1)
 	for _, side := range []float64{-1, 1} {
@@ -811,7 +747,7 @@ func buildCoast() *coastWorld {
 		}
 		var prevBack [backCols]math3d.Vec3
 		for idx, sr := range slopes {
-			if idx%4 != 0 && idx != len(slopes)-1 {
+			if idx%6 != 0 && idx != len(slopes)-1 {
 				continue
 			}
 			edge := sr.pts[len(sr.pts)-1]
@@ -841,12 +777,15 @@ func buildCoast() *coastWorld {
 		}
 	}
 
-	worldMesh, shadowMesh := cb.build()
+	worldMesh, shadowMesh := cb.buildWithExtraShadows(veg.shadowVerts, veg.shadowIndices)
 	return &coastWorld{
 		mesh:       worldMesh,
 		shadowMesh: shadowMesh,
 		skyMesh:    buildSkySphereMesh(),
 		seaMesh:    buildSeaPlaneMesh(),
+		veg:        veg,
+		meadow:     mead,
+		grainImg:   buildSurfaceGrainTexture(),
 		collider:   physics3d.NewTriMeshCollider(colVerts, colIdx),
 	}
 }

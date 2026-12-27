@@ -319,12 +319,12 @@ func (ds *driveSession) step(in vehicle3d.Input) {
 	off := math.Abs(float64(ds.car.Body.Pos.X) - routeX(s))
 	ds.contact = off > 4.95 && ds.speedMS() > 3
 
-	// Update visual wheel spin, steering, brake state, RPM, and engine load.
+	// Update visual wheel spin, steering, brake state (manual brake, handbrake, or corner assist), RPM, and load.
 	dt := stepDur.Seconds()
 	spd := float64(ds.speedMS())
 	ds.wheelRoll += spd * dt / 0.33
 	ds.steerAngle += (float64(in.Steer) - ds.steerAngle) * 0.2
-	ds.braking = in.Brake > 0.08
+	ds.braking = in.Brake > 0.03 || in.Handbrake
 
 	kmh := spd * 3.6
 	var gearMax float64 = 46

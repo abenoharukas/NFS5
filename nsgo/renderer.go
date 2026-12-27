@@ -14,7 +14,7 @@ const skyHex = 0x8fc2e8
 
 type renderer struct {
 	coast    *coastWorld
-	carParts []modelPart
+	carModel *r32ModelData
 
 	cam       *render3d.CameraBuffer
 	lights    *render3d.GPULightBuffer
@@ -22,9 +22,15 @@ type renderer struct {
 	layout    *gpu.BindGroupLayout
 	carPipe   *gpu.Pipeline
 
-	skyMat   *render3d.CustomMaterial
-	seaMat   *render3d.CustomMaterial
-	worldMat *render3d.CustomMaterial
+	skyMat    *render3d.CustomMaterial
+	seaMat    *render3d.CustomMaterial
+	worldMat  *render3d.CustomMaterial
+	canopyMat *render3d.CustomMaterial
+	barkMat   *render3d.CustomMaterial
+	meadowMat *render3d.CustomMaterial
+	shadowMat *render3d.CustomMaterial
+	haloMat   *render3d.CustomMaterial
+	plateMat  *render3d.CustomMaterial
 
 	worldMesh  *render3d.GPUColoredMesh
 	shadowMesh *render3d.GPUMesh
@@ -32,29 +38,39 @@ type renderer struct {
 	seaMesh    *render3d.GPUMesh
 	dummyDraw  *render3d.PBRDrawBuffer
 
-	carMeshes []*render3d.GPUMesh
-	carDraws  []*render3d.PBRDrawBuffer
+	// Instanced vegetation (7 prototypes: 3 firs, 2 pines, 1 cypress, 1 shrub)
+	crownMeshes  []*render3d.GPUMesh
+	trunkMeshes  []*render3d.GPUMesh
+	crownInstBuf []*render3d.InstancedAttributeBuffer
+	trunkInstBuf []*render3d.InstancedAttributeBuffer
 
-	// Cockpit steering rim + orange marker + rear brake glow halos + contact shadow.
+	// Instanced meadows (grass tufts & 5-petal golden wildflowers)
+	grassMesh     *render3d.GPUColoredMesh
+	flowerMesh    *render3d.GPUColoredMesh
+	grassInstBuf  *render3d.InstancedAttributeBuffer
+	flowerInstBuf *render3d.InstancedAttributeBuffer
+
+	// R32 GLB sub-meshes + cockpit + contact shadow + 4 additive brake halos
+	carMeshes  []*render3d.GPUMesh
+	carDraws   []*render3d.PBRDrawBuffer
+	hasPlate   bool
 	dashMesh   *render3d.GPUMesh
 	wheelRim   *render3d.GPUMesh
 	stripeMesh *render3d.GPUMesh
-	shadowQuad *render3d.GPUMesh
-	haloQuad   *render3d.GPUMesh
+	uvQuadMesh *render3d.GPUMesh
 	dashDraw   *render3d.PBRDrawBuffer
 	rimDraw    *render3d.PBRDrawBuffer
 	stripeDraw *render3d.PBRDrawBuffer
-	shadQDraw  *render3d.PBRDrawBuffer
-	haloDraws  [4]*render3d.PBRDrawBuffer
 }
 
-func newRenderer(coast *coastWorld, carParts []modelPart) *renderer {
-	return &renderer{coast: coast, carParts: carParts}
+func newRenderer(coast *coastWorld, carModel *r32ModelData) *renderer {
+	return &renderer{coast: coast, carModel: carModel}
 }
 
 func (r *renderer) ready() bool {
 	return r.carPipe != nil && r.carPipe.Valid() &&
 		r.skyMat != nil && r.seaMat != nil && r.worldMat != nil &&
+		r.canopyMat != nil && r.barkMat != nil && r.meadowMat != nil &&
 		r.cam != nil && r.cam.Buffer().Valid() &&
 		r.lights.Valid() && r.shadowMap != nil
 }
@@ -62,11 +78,11 @@ func (r *renderer) ready() bool {
 func unitBoxMesh() render3d.Mesh {
 	var cb colorBuilder
 	cb.boxKind(math3d.Vec3{}, math3d.Vec3One(), math3d.Vec4{X: 1, Y: 1, Z: 1, W: 1}, 0, false)
-	m, _ := cb.build()
+	m, _ := cb.buildWithExtraShadows(nil, nil)
 	return m.Mesh()
 }
 
-func unitQuadMesh() render3d.Mesh {
+func unitUVQuadMesh() render3d.Mesh {
 	return render3d.Mesh{
 		Positions: []math3d.Vec3{
 			{X: -0.5, Y: -0.5, Z: 0},
@@ -74,8 +90,12 @@ func unitQuadMesh() render3d.Mesh {
 			{X: 0.5, Y: 0.5, Z: 0},
 			{X: -0.5, Y: 0.5, Z: 0},
 		},
-		Normals: []math3d.Vec3{
-			{Z: 1}, {Z: 1}, {Z: 1}, {Z: 1},
+		Normals: []math3d.Vec3{{Z: 1}, {Z: 1}, {Z: 1}, {Z: 1}},
+		UVs: []math3d.Vec2{
+			{X: 0, Y: 0},
+			{X: 1, Y: 0},
+			{X: 1, Y: 1},
+			{X: 0, Y: 1},
 		},
 		Indices: []uint32{0, 1, 2, 2, 3, 0},
 	}
@@ -92,19 +112,16 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 	sunDir := math3d.Vec3{X: -0.55, Y: -0.83, Z: 0.5}.Norm()
 	rig := render3d.LightRig{
 		Ambient: render3d.AmbientLight{
-			Color:     math3d.Vec3{X: 0.58, Y: 0.74, Z: 0.88},
-			Intensity: 1.05,
+			Color:     math3d.Vec3{X: 0.62, Y: 0.78, Z: 0.92},
+			Intensity: 1.15,
 		},
 		Directional: []render3d.DirectionalLight{{
 			Direction: sunDir,
-			Color:     math3d.Vec3{X: 1.0, Y: 0.94, Z: 0.76},
+			Color:     math3d.Vec3{X: 1.0, Y: 0.95, Z: 0.80},
 			Intensity: 2.75,
 		}},
 	}
-	lights, err := render3d.NewLightBuffer(cx, dev, rig, render3d.LightBufferOptions{
-		Label:    "nfs5.lights",
-		Retained: true,
-	})
+	lights, err := render3d.NewLightBuffer(cx, dev, rig, render3d.LightBufferOptions{Label: "nfs5.lights", Retained: true})
 	if err != nil {
 		return fmt.Errorf("light buffer: %w", err)
 	}
@@ -137,6 +154,32 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("upload sea: %w", err)
 	}
 
+	// Upload procedural textures: 512x512 surface grain, 64^3 3D leaf noise, 256x256 bark, and R32 plate!
+	grainTex, err := render3d.UploadTexture(cx, dev, r.coast.grainImg, render3d.TextureUpload{Label: "nfs5.grain", Retained: true})
+	if err != nil {
+		return fmt.Errorf("upload grain tex: %w", err)
+	}
+	barkTex, err := render3d.UploadTexture(cx, dev, r.coast.veg.barkImg, render3d.TextureUpload{Label: "nfs5.bark", Retained: true})
+	if err != nil {
+		return fmt.Errorf("upload bark tex: %w", err)
+	}
+	repeatSamp, err := render3d.NewGPUSampler(cx, dev, render3d.SamplerLinearRepeat())
+	if err != nil {
+		return fmt.Errorf("repeat sampler: %w", err)
+	}
+	leafNoise3D, err := render3d.UploadTexture3D(cx, dev, render3d.Texture3DDesc{
+		Label:    "nfs5.leafnoise3d",
+		Width:    64,
+		Height:   64,
+		Depth:    64,
+		Format:   gpu.FormatRGBA8Unorm,
+		Data:     r.coast.veg.noise3D,
+		Retained: true,
+	})
+	if err != nil {
+		return fmt.Errorf("upload leafNoise3D: %w", err)
+	}
+
 	var layout *gpu.BindGroupLayout
 	mkDraw := func(model math3d.Mat4, mat render3d.PBRMaterial) (*render3d.PBRDrawBuffer, error) {
 		b, e := render3d.NewPBRDrawBuffer(cx, dev, layout, render3d.NewPBRDrawUniform(model, mat), true)
@@ -150,16 +193,15 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		return err
 	}
 
-	// Custom WGSL sky, sea, and world materials (exact main.js + surfaces.js + canopy.js + ShadowWGSL!).
 	depthWriteOff := false
+
+	// 1. Sky material (main.js)
 	skyMat, err := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
 		Label:        "nfs5.sky.mat",
 		Language:     render3d.ShaderWGSL,
 		Source:       skyShaderWGSL,
 		CameraLayout: cam.Layout(),
-		Params: []render3d.ShaderParamDesc{
-			{Name: "center_time", Kind: render3d.ParamVec4, Default: math3d.Vec4{}},
-		},
+		Params:       []render3d.ShaderParamDesc{{Name: "center_time", Kind: render3d.ParamVec4, Default: math3d.Vec4{}}},
 		Cull:         gpu.CullNone,
 		DepthFormat:  gpu.FormatDepth24Plus,
 		DepthWrite:   &depthWriteOff,
@@ -167,25 +209,25 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		Retained:     true,
 	})
 	if err != nil {
-		return fmt.Errorf("sky material: %w", err)
+		return fmt.Errorf("sky mat: %w", err)
 	}
 
+	// 2. Sea material (main.js)
 	seaMat, err := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
 		Label:        "nfs5.sea.mat",
 		Language:     render3d.ShaderWGSL,
 		Source:       seaShaderWGSL,
 		CameraLayout: cam.Layout(),
-		Params: []render3d.ShaderParamDesc{
-			{Name: "center_time", Kind: render3d.ParamVec4, Default: math3d.Vec4{}},
-		},
-		Cull:        gpu.CullNone,
-		DepthFormat: gpu.FormatDepth24Plus,
-		Retained:    true,
+		Params:       []render3d.ShaderParamDesc{{Name: "center_time", Kind: render3d.ParamVec4, Default: math3d.Vec4{}}},
+		Cull:         gpu.CullNone,
+		DepthFormat:  gpu.FormatDepth24Plus,
+		Retained:     true,
 	})
 	if err != nil {
-		return fmt.Errorf("sea material: %w", err)
+		return fmt.Errorf("sea mat: %w", err)
 	}
 
+	// 3. World terrain/road/cliffs/village/freighter material (surfaces.js + ShadowWGSL + FogExp2)
 	cvl := render3d.ColoredVertexLayout()
 	worldMat, err := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
 		Label:        "nfs5.world.mat",
@@ -196,25 +238,265 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		DrawLayout:   layout,
 		ExtraLayout:  shadowMap.Layout(),
 		VertexLayout: &cvl,
-		Params: []render3d.ShaderParamDesc{
-			{Name: "params", Kind: render3d.ParamVec4, Default: math3d.Vec4{}},
-		},
-		Cull:        gpu.CullNone,
-		DepthFormat: gpu.FormatDepth24Plus,
-		Retained:    true,
+		Params:       []render3d.ShaderParamDesc{{Name: "grain", Kind: render3d.ParamTexture}},
+		Cull:         gpu.CullNone,
+		DepthFormat:  gpu.FormatDepth24Plus,
+		Retained:     true,
 	})
 	if err != nil {
-		return fmt.Errorf("world material: %w", err)
+		return fmt.Errorf("world mat: %w", err)
+	}
+	if err := worldMat.SetTexture("grain", grainTex, repeatSamp); err != nil {
+		return fmt.Errorf("world grain tex: %w", err)
 	}
 
-	// Upload R32 GLB sub-meshes + cockpit/shadow/brake-halo helpers.
-	carMeshes := make([]*render3d.GPUMesh, len(r.carParts))
-	carDraws := make([]*render3d.PBRDrawBuffer, len(r.carParts))
-	for i, part := range r.carParts {
-		gm, e := render3d.UploadMesh(cx, dev, part.mesh, render3d.MeshUpload{
-			Label:    fmt.Sprintf("nfs5.r32.%d", i),
+	// 4. Instanced watercolor tree canopy material (canopy.js + 64^3 3D noise + ShadowWGSL)
+	treeAttrs := append(render3d.Mat4InstanceAttributes(3, 0), render3d.InstanceAttributeDesc{Name: "tint", Location: 7, Format: gpu.VertexFloat32x4})
+	treeInstLayout, err := render3d.PackInstanceStreamLayout(treeAttrs...)
+	if err != nil {
+		return fmt.Errorf("tree inst layout: %w", err)
+	}
+	canopyMat, err := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
+		Label:           "nfs5.canopy.mat",
+		Language:        render3d.ShaderWGSL,
+		Prelude:         render3d.ShadowWGSL,
+		Source:          canopyShaderWGSL,
+		CameraLayout:    cam.Layout(),
+		DrawLayout:      layout,
+		ExtraLayout:     shadowMap.Layout(),
+		InstanceLayouts: []render3d.InstanceStreamLayout{treeInstLayout},
+		Params:          []render3d.ShaderParamDesc{{Name: "leafNoise", Kind: render3d.ParamTexture3D}},
+		Cull:            gpu.CullNone,
+		DepthFormat:     gpu.FormatDepth24Plus,
+		Retained:        true,
+	})
+	if err != nil {
+		return fmt.Errorf("canopy mat: %w", err)
+	}
+	if err := canopyMat.SetTexture3DWithSampler("leafNoise", leafNoise3D, repeatSamp); err != nil {
+		return fmt.Errorf("canopy noise3d: %w", err)
+	}
+
+	// 5. Instanced bark material (vegetation.js + bark texture + ShadowWGSL)
+	barkMat, err := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
+		Label:           "nfs5.bark.mat",
+		Language:        render3d.ShaderWGSL,
+		Prelude:         render3d.ShadowWGSL,
+		Source:          barkShaderWGSL,
+		CameraLayout:    cam.Layout(),
+		DrawLayout:      layout,
+		ExtraLayout:     shadowMap.Layout(),
+		InstanceLayouts: []render3d.InstanceStreamLayout{treeInstLayout},
+		Params:          []render3d.ShaderParamDesc{{Name: "bark", Kind: render3d.ParamTexture}},
+		Cull:            gpu.CullBack,
+		DepthFormat:     gpu.FormatDepth24Plus,
+		Retained:        true,
+	})
+	if err != nil {
+		return fmt.Errorf("bark mat: %w", err)
+	}
+	if err := barkMat.SetTexture("bark", barkTex, repeatSamp); err != nil {
+		return fmt.Errorf("bark tex: %w", err)
+	}
+
+	// 6. Instanced meadow grass & wildflowers material (meadow.js + ShadowWGSL)
+	meadowInstLayout, err := render3d.PackInstanceStreamLayout(render3d.Mat4InstanceAttributes(4, 0)...)
+	if err != nil {
+		return fmt.Errorf("meadow inst layout: %w", err)
+	}
+	meadowMat, err := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
+		Label:           "nfs5.meadow.mat",
+		Language:        render3d.ShaderWGSL,
+		Prelude:         render3d.ShadowWGSL,
+		Source:          meadowShaderWGSL,
+		CameraLayout:    cam.Layout(),
+		DrawLayout:      layout,
+		ExtraLayout:     shadowMap.Layout(),
+		VertexLayout:    &cvl,
+		InstanceLayouts: []render3d.InstanceStreamLayout{meadowInstLayout},
+		Cull:            gpu.CullNone,
+		DepthFormat:     gpu.FormatDepth24Plus,
+		Retained:        true,
+	})
+	if err != nil {
+		return fmt.Errorf("meadow mat: %w", err)
+	}
+
+	// 7. Soft contact shadow material (alpha blend, depth write off)
+	shadowMat, err := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
+		Label:        "nfs5.cshadow.mat",
+		Language:     render3d.ShaderWGSL,
+		Source:       contactShadowWGSL,
+		CameraLayout: cam.Layout(),
+		Params:       []render3d.ShaderParamDesc{{Name: "model", Kind: render3d.ParamMat4, Default: math3d.Mat4Identity()}},
+		Blend:        gpu.BlendAlpha(),
+		Cull:         gpu.CullNone,
+		DepthFormat:  gpu.FormatDepth24Plus,
+		DepthWrite:   &depthWriteOff,
+		Retained:     true,
+	})
+	if err != nil {
+		return fmt.Errorf("contact shadow mat: %w", err)
+	}
+
+	// 8. Additive radial red brake-light halo material (r32.js)
+	haloMat, err := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
+		Label:        "nfs5.halo.mat",
+		Language:     render3d.ShaderWGSL,
+		Source:       haloShaderWGSL,
+		CameraLayout: cam.Layout(),
+		Params:       []render3d.ShaderParamDesc{{Name: "model", Kind: render3d.ParamMat4, Default: math3d.Mat4Identity()}},
+		Blend:        gpu.BlendAdditive(),
+		Cull:         gpu.CullNone,
+		DepthFormat:  gpu.FormatDepth24Plus,
+		DepthWrite:   &depthWriteOff,
+		Retained:     true,
+	})
+	if err != nil {
+		return fmt.Errorf("halo mat: %w", err)
+	}
+
+	// 9. Textured Japanese license plate material (if embedded image decoded)
+	var plateMat *render3d.CustomMaterial
+	hasPlate := false
+	if r.carModel.plateImg != nil {
+		plateTex, e := render3d.UploadTexture(cx, dev, r.carModel.plateImg, render3d.TextureUpload{Label: "nfs5.plate", Retained: true})
+		if e == nil {
+			clampSamp, _ := render3d.NewGPUSampler(cx, dev, render3d.SamplerLinearClamp())
+			pm, e2 := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
+				Label:        "nfs5.plate.mat",
+				Language:     render3d.ShaderWGSL,
+				Source:       plateShaderWGSL,
+				CameraLayout: cam.Layout(),
+				Params: []render3d.ShaderParamDesc{
+					{Name: "model", Kind: render3d.ParamMat4, Default: math3d.Mat4Identity()},
+					{Name: "plate", Kind: render3d.ParamTexture},
+				},
+				Cull:        gpu.CullNone,
+				DepthFormat: gpu.FormatDepth24Plus,
+				Retained:    true,
+			})
+			if e2 == nil {
+				_ = pm.SetTexture("plate", plateTex, clampSamp)
+				plateMat = pm
+				hasPlate = true
+			}
+		}
+	}
+
+	// Upload instanced tree prototype meshes + instance attribute buffers!
+	nProtos := len(r.coast.veg.protos)
+	crownMeshes := make([]*render3d.GPUMesh, nProtos)
+	trunkMeshes := make([]*render3d.GPUMesh, nProtos)
+	crownInstBuf := make([]*render3d.InstancedAttributeBuffer, nProtos)
+	trunkInstBuf := make([]*render3d.InstancedAttributeBuffer, nProtos)
+
+	uploadTreeInsts := func(label string, list []treeInstance) (*render3d.InstancedAttributeBuffer, error) {
+		if len(list) == 0 {
+			return nil, nil
+		}
+		buf, e := render3d.NewInstancedAttributeBufferWithOptions(cx, dev, treeInstLayout, render3d.InstancedAttributeBufferOptions{
+			Label:    label,
+			Capacity: len(list),
 			Retained: true,
 		})
+		if e != nil {
+			return nil, e
+		}
+		mats := make([]math3d.Mat4, len(list))
+		cols := make([]math3d.Vec4, len(list))
+		for i, it := range list {
+			mats[i] = it.mat
+			cols[i] = it.color
+		}
+		if e := buf.SetMat4Slice(3, mats); e != nil {
+			return nil, e
+		}
+		if e := buf.SetVec4Slice(7, cols); e != nil {
+			return nil, e
+		}
+		if e := buf.Upload(dev); e != nil {
+			return nil, e
+		}
+		return buf, nil
+	}
+
+	for i, pr := range r.coast.veg.protos {
+		if len(pr.crown.Positions) > 0 && len(r.coast.veg.crownInsts[i]) > 0 {
+			gm, e := render3d.UploadMesh(cx, dev, pr.crown, render3d.MeshUpload{Label: fmt.Sprintf("nfs5.crown.%d", i), Retained: true})
+			if e != nil {
+				return e
+			}
+			crownMeshes[i] = gm
+			cb, e := uploadTreeInsts(fmt.Sprintf("nfs5.crown.inst.%d", i), r.coast.veg.crownInsts[i])
+			if e != nil {
+				return e
+			}
+			crownInstBuf[i] = cb
+		}
+		if len(pr.trunk.Positions) > 0 && len(r.coast.veg.trunkInsts[i]) > 0 {
+			gm, e := render3d.UploadMesh(cx, dev, pr.trunk, render3d.MeshUpload{Label: fmt.Sprintf("nfs5.trunk.%d", i), Retained: true})
+			if e != nil {
+				return e
+			}
+			trunkMeshes[i] = gm
+			tb, e := uploadTreeInsts(fmt.Sprintf("nfs5.trunk.inst.%d", i), r.coast.veg.trunkInsts[i])
+			if e != nil {
+				return e
+			}
+			trunkInstBuf[i] = tb
+		}
+	}
+
+	// Upload instanced meadow grass & wildflower prototypes + buffers!
+	var grassMesh, flowerMesh *render3d.GPUColoredMesh
+	var grassInstBuf, flowerInstBuf *render3d.InstancedAttributeBuffer
+	uploadMat4Insts := func(label string, mats []math3d.Mat4) (*render3d.InstancedAttributeBuffer, error) {
+		if len(mats) == 0 {
+			return nil, nil
+		}
+		buf, e := render3d.NewInstancedAttributeBufferWithOptions(cx, dev, meadowInstLayout, render3d.InstancedAttributeBufferOptions{
+			Label:    label,
+			Capacity: len(mats),
+			Retained: true,
+		})
+		if e != nil {
+			return nil, e
+		}
+		if e := buf.SetMat4Slice(4, mats); e != nil {
+			return nil, e
+		}
+		if e := buf.Upload(dev); e != nil {
+			return nil, e
+		}
+		return buf, nil
+	}
+	if len(r.coast.meadow.grassInsts) > 0 {
+		grassMesh, err = render3d.UploadColoredMesh(cx, dev, r.coast.meadow.grassProto, render3d.MeshUpload{Label: "nfs5.grass", Retained: true})
+		if err != nil {
+			return err
+		}
+		grassInstBuf, err = uploadMat4Insts("nfs5.grass.inst", r.coast.meadow.grassInsts)
+		if err != nil {
+			return err
+		}
+	}
+	if len(r.coast.meadow.flowerInsts) > 0 {
+		flowerMesh, err = render3d.UploadColoredMesh(cx, dev, r.coast.meadow.flowerProto, render3d.MeshUpload{Label: "nfs5.flowers", Retained: true})
+		if err != nil {
+			return err
+		}
+		flowerInstBuf, err = uploadMat4Insts("nfs5.flowers.inst", r.coast.meadow.flowerInsts)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Upload R32 GLB sub-meshes + cockpit/quad meshes.
+	carMeshes := make([]*render3d.GPUMesh, len(r.carModel.parts))
+	carDraws := make([]*render3d.PBRDrawBuffer, len(r.carModel.parts))
+	for i, part := range r.carModel.parts {
+		gm, e := render3d.UploadMesh(cx, dev, part.mesh, render3d.MeshUpload{Label: fmt.Sprintf("nfs5.r32.%d", i), Retained: true})
 		if e != nil {
 			return fmt.Errorf("upload r32 %d: %w", i, e)
 		}
@@ -227,7 +509,7 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 	}
 
 	boxM := unitBoxMesh()
-	quadM := unitQuadMesh()
+	quadM := unitUVQuadMesh()
 	dashMesh, err := render3d.UploadMesh(cx, dev, boxM, render3d.MeshUpload{Label: "nfs5.dash", Retained: true})
 	if err != nil {
 		return err
@@ -240,15 +522,10 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return err
 	}
-	shadowQuad, err := render3d.UploadMesh(cx, dev, quadM, render3d.MeshUpload{Label: "nfs5.cshadow", Retained: true})
+	uvQuadMesh, err := render3d.UploadMesh(cx, dev, quadM, render3d.MeshUpload{Label: "nfs5.uvquad", Retained: true})
 	if err != nil {
 		return err
 	}
-	haloQuad, err := render3d.UploadMesh(cx, dev, quadM, render3d.MeshUpload{Label: "nfs5.halo", Retained: true})
-	if err != nil {
-		return err
-	}
-
 	dashDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{BaseColor: math3d.Vec3{X: 0.08, Y: 0.09, Z: 0.11}, Roughness: 0.7})
 	if err != nil {
 		return err
@@ -260,21 +537,6 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 	stripeDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{BaseColor: math3d.Vec3{X: 0.96, Y: 0.65, Z: 0.25}, Emissive: math3d.Vec3{X: 0.6, Y: 0.35, Z: 0.1}, Roughness: 0.5})
 	if err != nil {
 		return err
-	}
-	shadQDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{BaseColor: math3d.Vec3{X: 0.03, Y: 0.025, Z: 0.04}, Roughness: 1.0})
-	if err != nil {
-		return err
-	}
-	var haloDraws [4]*render3d.PBRDrawBuffer
-	for i := range haloDraws {
-		haloDraws[i], err = mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{
-			BaseColor: math3d.Vec3{X: 1, Y: 0.12, Z: 0.05},
-			Emissive:  math3d.Vec3{X: 3.6, Y: 0.15, Z: 0.04},
-			Roughness: 0.2,
-		})
-		if err != nil {
-			return err
-		}
 	}
 
 	carPipe, err := render3d.NewLitPBRPipelineWithOptions(cx, dev, cam.Layout(), lights.Layout(), layout, render3d.LitPBRPipelineOptions{
@@ -289,11 +551,14 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 	r.cam, r.lights, r.shadowMap, r.layout = cam, lights, shadowMap, layout
 	r.carPipe = carPipe
 	r.skyMat, r.seaMat, r.worldMat = skyMat, seaMat, worldMat
-	r.worldMesh, r.shadowMesh, r.skyMesh, r.seaMesh = worldMesh, shadowMesh, skyMesh, seaMesh
-	r.dummyDraw = dummyDraw
+	r.canopyMat, r.barkMat, r.meadowMat = canopyMat, barkMat, meadowMat
+	r.shadowMat, r.haloMat, r.plateMat, r.hasPlate = shadowMat, haloMat, plateMat, hasPlate
+	r.worldMesh, r.shadowMesh, r.skyMesh, r.seaMesh, r.dummyDraw = worldMesh, shadowMesh, skyMesh, seaMesh, dummyDraw
+	r.crownMeshes, r.trunkMeshes, r.crownInstBuf, r.trunkInstBuf = crownMeshes, trunkMeshes, crownInstBuf, trunkInstBuf
+	r.grassMesh, r.flowerMesh, r.grassInstBuf, r.flowerInstBuf = grassMesh, flowerMesh, grassInstBuf, flowerInstBuf
 	r.carMeshes, r.carDraws = carMeshes, carDraws
-	r.dashMesh, r.wheelRim, r.stripeMesh, r.shadowQuad, r.haloQuad = dashMesh, wheelRim, stripeMesh, shadowQuad, haloQuad
-	r.dashDraw, r.rimDraw, r.stripeDraw, r.shadQDraw, r.haloDraws = dashDraw, rimDraw, stripeDraw, shadQDraw, haloDraws
+	r.dashMesh, r.wheelRim, r.stripeMesh, r.uvQuadMesh = dashMesh, wheelRim, stripeMesh, uvQuadMesh
+	r.dashDraw, r.rimDraw, r.stripeDraw = dashDraw, rimDraw, stripeDraw
 	return nil
 }
 
@@ -319,7 +584,7 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 	}
 	r.cam.WriteCamera(&cam)
 
-	// Update 2048x2048 directional sun shadow map centered ahead of the car (main.js:184-185).
+	// 2048x2048 directional sun shadow map following the car (main.js:184-185).
 	sunTarget := math3d.Vec3{
 		X: float32(routeX(cs.station)),
 		Y: float32(routeY(cs.station)),
@@ -340,13 +605,13 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 
 	chassis := math3d.TRS(cs.pos.Add(math3d.Vec3{Y: -0.44}), cs.rot, math3d.Vec3One())
 
-	// 1. Offscreen sun shadow depth pass (trees/buildings/gallery + R32 car!).
+	// 1. Offscreen sun shadow pass (trees/gallery/buildings + R32 car!).
 	if sPass := r.shadowMap.BeginShadowPass(dev, frame); sPass != nil {
 		if r.shadowMesh.Valid() {
 			r.shadowMap.DrawCaster(sPass, r.shadowMesh, math3d.Mat4Identity())
 		}
 		if cs.showCar {
-			for i, part := range r.carParts {
+			for i, part := range r.carModel.parts {
 				if part.isGlass || !r.carMeshes[i].Valid() {
 					continue
 				}
@@ -356,18 +621,20 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 		sPass.End()
 	}
 
-	// Update custom material uniforms.
 	_ = r.skyMat.SetVec4("center_time", math3d.Vec4{X: cam.Pos.X, Y: cam.Pos.Y, Z: cam.Pos.Z, W: cs.clockTime})
 	_ = r.skyMat.Sync(dev)
 	_ = r.seaMat.SetVec4("center_time", math3d.Vec4{X: 0, Y: 0, Z: float32(-cs.station), W: cs.clockTime})
 	_ = r.seaMat.Sync(dev)
 	_ = r.worldMat.Sync(dev)
+	_ = r.canopyMat.Sync(dev)
+	_ = r.barkMat.Sync(dev)
+	_ = r.meadowMat.Sync(dev)
 
 	pass := frame.BeginRenderPass(gpu.RenderPassDesc{Label: "nfs5.forward"})
 	pass.ClearColor(core.RGB(skyHex))
 	pass.ClearDepth(1)
 
-	// 2. Procedural WGSL sky dome with animated cumulus clouds & sun halo.
+	// 2. Sky dome with animated cumulus clouds & sun glow.
 	if r.skyMesh.Valid() {
 		pass.SetPipeline(r.skyMat.Pipeline())
 		pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
@@ -375,7 +642,7 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 		r.skyMesh.Draw(pass)
 	}
 
-	// 3. Procedural WGSL animated Mediterranean sea (waves, ripples, sun glints, freighter reflection).
+	// 3. Animated Mediterranean sea with waves, glints & freighter reflection.
 	if r.seaMesh.Valid() {
 		pass.SetPipeline(r.seaMat.Pipeline())
 		pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
@@ -383,7 +650,7 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 		r.seaMesh.Draw(pass)
 	}
 
-	// 4. Côte d’Azur world with Hemisphere + Sun + 2048x2048 shadows + surfaces.js + canopy.js + FogExp2!
+	// 4. Côte d’Azur terrain, road with tire tracks, cliffs, village, freighter, gallery, lighthouse.
 	if r.worldMesh.Valid() {
 		pass.SetPipeline(r.worldMat.Pipeline())
 		pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
@@ -393,30 +660,72 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 		r.worldMesh.Draw(pass)
 	}
 
-	// 5. Nissan Skyline R32 GT-R (GLB sub-meshes + spinning/steering wheels + brake lights + cockpit wheel).
+	// 5. Instanced procedural bark tree trunks & limbs (vegetation.js).
+	pass.SetPipeline(r.barkMat.Pipeline())
+	pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
+	pass.SetBindGroup(render3d.PBRDrawGroup, r.dummyDraw.BindGroup())
+	pass.SetBindGroup(render3d.ShadowGroup, r.shadowMap.BindGroup())
+	for i := range r.trunkMeshes {
+		if r.trunkMeshes[i] != nil && r.trunkMeshes[i].Valid() && r.trunkInstBuf[i] != nil {
+			_ = r.barkMat.DrawInstanced(pass, r.trunkMeshes[i], r.trunkInstBuf[i])
+		}
+	}
+
+	// 6. Instanced watercolor tree canopies & shrubs (exact canopy.js 64^3 3D noise + broken edge discard!).
+	pass.SetPipeline(r.canopyMat.Pipeline())
+	pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
+	pass.SetBindGroup(render3d.PBRDrawGroup, r.dummyDraw.BindGroup())
+	pass.SetBindGroup(render3d.ShadowGroup, r.shadowMap.BindGroup())
+	for i := range r.crownMeshes {
+		if r.crownMeshes[i] != nil && r.crownMeshes[i].Valid() && r.crownInstBuf[i] != nil {
+			_ = r.canopyMat.DrawInstanced(pass, r.crownMeshes[i], r.crownInstBuf[i])
+		}
+	}
+
+	// 7. Instanced sunlit meadows & 5-petal yellow wildflowers (exact meadow.js!).
+	pass.SetPipeline(r.meadowMat.Pipeline())
+	pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
+	pass.SetBindGroup(render3d.PBRDrawGroup, r.dummyDraw.BindGroup())
+	pass.SetBindGroup(render3d.ShadowGroup, r.shadowMap.BindGroup())
+	if r.grassMesh != nil && r.grassMesh.Valid() && r.grassInstBuf != nil {
+		_ = r.meadowMat.DrawColoredInstanced(pass, r.grassMesh, r.grassInstBuf)
+	}
+	if r.flowerMesh != nil && r.flowerMesh.Valid() && r.flowerInstBuf != nil {
+		_ = r.meadowMat.DrawColoredInstanced(pass, r.flowerMesh, r.flowerInstBuf)
+	}
+
+	// 8. Nissan Skyline R32 GT-R (soft contact shadow + body + wheels + license plate + glowing brake lights + additive halos!).
 	if cs.showCar {
+		// Soft alpha-blended rounded contact shadow under tyres (r32.js:84-95).
+		if !cs.inside && r.uvQuadMesh.Valid() {
+			sqMat := chassis.Mul(math3d.TRS(
+				math3d.Vec3{Y: 0.028},
+				math3d.QuatFromAxisAngle(math3d.Vec3{X: 1}, -1.5707963),
+				math3d.Vec3{X: 2.65, Y: 5.36, Z: 1},
+			))
+			_ = r.shadowMat.SetMat4("model", sqMat)
+			_ = r.shadowMat.Sync(dev)
+			pass.SetPipeline(r.shadowMat.Pipeline())
+			pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
+			r.shadowMat.Bind(pass)
+			r.uvQuadMesh.Draw(pass)
+		}
+
 		pass.SetPipeline(r.carPipe)
 		pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
 		r.lights.Bind(pass)
 		pass.SetBindGroup(render3d.ShadowGroup, r.shadowMap.BindGroup())
 
-		// Soft contact shadow directly under the tyres.
-		if !cs.inside && r.shadowQuad.Valid() {
-			sqMat := chassis.Mul(math3d.TRS(
-				math3d.Vec3{Y: 0.035},
-				math3d.QuatFromAxisAngle(math3d.Vec3{X: 1}, -1.5707963),
-				math3d.Vec3{X: 2.0, Y: 4.5, Z: 1},
-			))
-			r.shadQDraw.Write(dev, render3d.NewPBRDrawUniform(sqMat, render3d.PBRMaterial{BaseColor: math3d.Vec3{X: 0.02, Y: 0.02, Z: 0.03}, Roughness: 1}))
-			pass.SetBindGroup(render3d.PBRDrawGroup, r.shadQDraw.BindGroup())
-			r.shadowQuad.Draw(pass)
-		}
-
-		for i, part := range r.carParts {
+		var plateIndices []int
+		for i, part := range r.carModel.parts {
 			if !r.carMeshes[i].Valid() || !r.carDraws[i].Valid() {
 				continue
 			}
 			if part.isGlass && cs.inside {
+				continue
+			}
+			if part.isPlate && r.hasPlate {
+				plateIndices = append(plateIndices, i)
 				continue
 			}
 			localMat := part.local
@@ -440,23 +749,7 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 			r.carMeshes[i].Draw(pass)
 		}
 
-		// Four iconic R32 round brake-light glow halos when braking outside cockpit (r32.js:76-80).
-		if cs.braking && !cs.inside && r.haloQuad.Valid() {
-			lamps := [4][2]float32{{-0.417, 2.21}, {-0.65, 2.19}, {0.417, 2.21}, {0.65, 2.19}}
-			haloMat := render3d.PBRMaterial{
-				BaseColor: math3d.Vec3{X: 1, Y: 0.14, Z: 0.05},
-				Emissive:  math3d.Vec3{X: 4.0, Y: 0.16, Z: 0.04},
-				Roughness: 0.2,
-			}
-			for i, lp := range lamps {
-				m := chassis.Mul(math3d.TRS(math3d.Vec3{X: lp[0], Y: 0.727, Z: lp[1]}, math3d.QuatIdentity(), math3d.Vec3{X: 0.22, Y: 0.22, Z: 1}))
-				r.haloDraws[i].Write(dev, render3d.NewPBRDrawUniform(m, haloMat))
-				pass.SetBindGroup(render3d.PBRDrawGroup, r.haloDraws[i].BindGroup())
-				r.haloQuad.Draw(pass)
-			}
-		}
-
-		// Right-hand-drive cockpit console & animated steering wheel rim (r32.js:97-112).
+		// Right-hand-drive cockpit console & animated steering wheel rim.
 		if cs.inside && r.dashMesh.Valid() {
 			dashM := chassis.Mul(math3d.TRS(math3d.Vec3{X: 0, Y: 0.74, Z: -0.62}, math3d.QuatIdentity(), math3d.Vec3{X: 1.46, Y: 0.24, Z: 0.27}))
 			r.dashDraw.Write(dev, render3d.NewPBRDrawUniform(dashM, render3d.PBRMaterial{BaseColor: math3d.Vec3{X: 0.08, Y: 0.09, Z: 0.11}, Roughness: 0.7}))
@@ -474,6 +767,32 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 			r.stripeDraw.Write(dev, render3d.NewPBRDrawUniform(stripeM, render3d.PBRMaterial{BaseColor: math3d.Vec3{X: 0.96, Y: 0.65, Z: 0.25}, Emissive: math3d.Vec3{X: 0.6, Y: 0.35, Z: 0.1}, Roughness: 0.4}))
 			pass.SetBindGroup(render3d.PBRDrawGroup, r.stripeDraw.BindGroup())
 			r.stripeMesh.Draw(pass)
+		}
+
+		// Textured Japanese license plates ("品川 33 / ぬ 32-90").
+		if r.hasPlate && len(plateIndices) > 0 {
+			pass.SetPipeline(r.plateMat.Pipeline())
+			pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
+			for _, idx := range plateIndices {
+				_ = r.plateMat.SetMat4("model", chassis.Mul(r.carModel.parts[idx].local))
+				_ = r.plateMat.Sync(dev)
+				r.plateMat.Bind(pass)
+				r.carMeshes[idx].Draw(pass)
+			}
+		}
+
+		// Four iconic R32 additive radial red brake halos when braking (r32.js:63-81).
+		if cs.braking && !cs.inside && r.uvQuadMesh.Valid() {
+			lamps := [4][2]float32{{-0.417, 2.215}, {-0.65, 2.195}, {0.417, 2.215}, {0.65, 2.195}}
+			pass.SetPipeline(r.haloMat.Pipeline())
+			pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
+			for _, lp := range lamps {
+				m := chassis.Mul(math3d.TRS(math3d.Vec3{X: lp[0], Y: 0.727, Z: lp[1]}, math3d.QuatIdentity(), math3d.Vec3{X: 0.48, Y: 0.48, Z: 1}))
+				_ = r.haloMat.SetMat4("model", m)
+				_ = r.haloMat.Sync(dev)
+				r.haloMat.Bind(pass)
+				r.uvQuadMesh.Draw(pass)
+			}
 		}
 	}
 

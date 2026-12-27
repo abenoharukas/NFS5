@@ -50,18 +50,70 @@ var routeHeights = [][2]float64{
 	{2340, 28}, {2790, 54}, {3300, 17}, {3700, 32}, {4450, 8},
 }
 
-var routeMetres []float64
+var (
+	routeMetres  []float64
+	routeSeconds []float64
+	routeSecScale float64
+)
 
 func init() {
 	n := int(routeEnd-routeStart) + 1
 	routeMetres = make([]float64, n)
+	routeSeconds = make([]float64, n)
 	for i := 1; i < n; i++ {
 		s0 := routeStart + float64(i-1)
 		s1 := s0 + 1
 		dx := routeX(s1) - routeX(s0)
 		dy := routeY(s1) - routeY(s0)
-		routeMetres[i] = routeMetres[i-1] + math.Sqrt(1+dx*dx+dy*dy)
+		d := math.Sqrt(1 + dx*dx + dy*dy)
+		curv := math.Abs(routeX(s1+1) - 2*routeX(s1) + routeX(s0))
+		weight := 1.0 + 0.65*routeBay(s1) + 0.22*routeInland(s1) + 16.0*curv
+		routeMetres[i] = routeMetres[i-1] + d
+		routeSeconds[i] = routeSeconds[i-1] + d*weight
 	}
+	routeSecScale = routeDuration / routeSeconds[n-1]
+}
+
+func routeElapsed(s float64) float64 {
+	if s <= routeStart {
+		return 0
+	}
+	if s >= routeEnd {
+		return routeDuration
+	}
+	idx := s - routeStart
+	lo := int(math.Floor(idx))
+	hi := int(math.Ceil(idx))
+	if lo == hi {
+		return routeSeconds[lo] * routeSecScale
+	}
+	f := idx - float64(lo)
+	return (routeSeconds[lo]*(1-f) + routeSeconds[hi]*f) * routeSecScale
+}
+
+func routeStation(t float64) float64 {
+	if t <= 0 {
+		return routeStart
+	}
+	if t >= routeDuration {
+		return routeEnd
+	}
+	goal := t / routeSecScale
+	lo, hi := 0, len(routeSeconds)-1
+	for hi-lo > 1 {
+		mid := (lo + hi) >> 1
+		if routeSeconds[mid] <= goal {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	span := routeSeconds[hi] - routeSeconds[lo]
+	frac := 0.0
+	if span > 1e-9 {
+		frac = (goal - routeSeconds[lo]) / span
+	}
+	return routeStart + float64(lo) + frac
 }
 
 func smoothstep(a, b, s float64) float64 {

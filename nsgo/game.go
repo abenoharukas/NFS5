@@ -89,9 +89,11 @@ type nfs5Game struct {
 	frameTick *core.Signal[uint64]
 }
 
-func Root(cx *core.Scope) core.Node {
+func Root(cx *core.Scope) core.Node { return rootWithHook(cx, nil) }
+
+func rootWithHook(cx *core.Scope, started func(*nfs5Game)) core.Node {
 	coast := buildCoast()
-	carParts, err := loadR32Model()
+	carModel, err := loadR32Model()
 	g := &nfs5Game{
 		cx:           cx,
 		actions:      input.NewActions(),
@@ -140,7 +142,7 @@ func Root(cx *core.Scope) core.Node {
 		return g.errorView()
 	}
 	g.session = ds
-	g.renderer = newRenderer(coast, carParts)
+	g.renderer = newRenderer(coast, carModel)
 
 	Project.BindInput(g.actions)
 	g.actions.WatchKeys(cx)
@@ -157,6 +159,9 @@ func Root(cx *core.Scope) core.Node {
 		},
 	}
 	g.loop.Run(cx)
+	if started != nil {
+		started(g)
+	}
 
 	return core.View{
 		Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Background: core.RGB(skyHex)},
@@ -349,6 +354,9 @@ func (g *nfs5Game) tickRace() {
 		if g.session.finished {
 			g.setRaceState("finished")
 		}
+	} else {
+		// Allow pressing S / Space while stationary to visibly test the 4 round GT-R brake lights!
+		g.session.braking = in.Brake > 0.03 || in.Handbrake
 	}
 	g.updateCamera()
 	g.syncRaceHUD()
@@ -414,7 +422,7 @@ func (g *nfs5Game) tickTour() {
 			g.tourPlayLbl.Set("▶")
 		}
 	}
-	s := routeStart + (g.tourTime/routeDuration)*(routeEnd-routeStart)
+	s := routeStation(g.tourTime)
 	idx := 0
 	for i, st := range routeStops {
 		if s >= st.Station {
@@ -464,7 +472,7 @@ func (g *nfs5Game) onFrame(frame *gpu.Frame) {
 		}, cam)
 
 	case modeTour:
-		s := routeStart + (g.tourTime/routeDuration)*(routeEnd-routeStart)
+		s := routeStation(g.tourTime)
 		var eye, look math3d.Vec3
 		if g.tourRoad {
 			// Exact main.js:173-176 road camera with glance toward the freighter!
@@ -554,7 +562,7 @@ func (g *nfs5Game) toggleTourView() {
 }
 
 func (g *nfs5Game) tourStepStop(delta int) {
-	s := routeStart + (g.tourTime/routeDuration)*(routeEnd-routeStart)
+	s := routeStation(g.tourTime)
 	idx := 0
 	for i, st := range routeStops {
 		if s >= st.Station-1 {
@@ -562,7 +570,7 @@ func (g *nfs5Game) tourStepStop(delta int) {
 		}
 	}
 	next := (idx + delta + len(routeStops)) % len(routeStops)
-	g.tourTime = ((routeStops[next].Station - routeStart) / (routeEnd - routeStart)) * routeDuration
+	g.tourTime = routeElapsed(routeStops[next].Station)
 }
 
 func (g *nfs5Game) toggleInside() {

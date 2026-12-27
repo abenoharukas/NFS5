@@ -124,23 +124,25 @@ func newEngineAudio(cx *core.Scope) *engineAudio {
 		gain:   1.0,
 		done:   make(chan struct{}),
 	}
-	// Enable real-time software output so hardware audio actually plays on desktop/mobile/web!
 	mixer, err := sound.NewRealtimeMixer(cx, "nfs5.audio", sound.SoftwareOutputOptions{
 		SampleRate: engineSampleRate,
 		Channels:   2,
 	})
 	if err != nil {
-		// Fall back cleanly in headless environments without an audio device.
 		fmt.Printf("nfs5 audio: realtime output unavailable (%v)\n", err)
 		mixer = sound.NewMixer(cx, "nfs5.audio")
+	} else {
+		fmt.Printf("nfs5 audio: realtime output started (%d Hz stereo)\n", engineSampleRate)
 	}
 	mixer.SetDefaultMaster(1.0)
 	mixer.SetDefaultVolume("sfx", 1.0)
 	ea.mixer = mixer
 
+	// Pre-fill a small silent prime block before starting playback so the audio thread never starves.
+	ea.stream.Write(make([]float32, 1024))
+	go ea.produceLoop()
 	fx := mixer.StreamEffect(ea.stream, "sfx", 1)
 	fx.Play(audio.Voice{Volume: 1.0})
-	go ea.produceLoop()
 	return ea
 }
 

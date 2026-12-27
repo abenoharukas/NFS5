@@ -6,25 +6,41 @@ import (
 )
 
 func TestLoadR32AndCoast(t *testing.T) {
-	parts, err := loadR32Model()
+	carModel, err := loadR32Model()
 	if err != nil {
 		t.Fatalf("loadR32Model failed: %v", err)
 	}
-	if len(parts) == 0 {
+	if len(carModel.parts) == 0 {
 		t.Fatal("expected R32 GLB primitives, got 0")
 	}
-	totalTris := 0
-	for _, p := range parts {
-		totalTris += len(p.mesh.Indices) / 3
+	if carModel.plateImg == nil {
+		t.Fatal("expected decoded R32 Japanese license plate image")
 	}
-	t.Logf("R32 GLB loaded: %d parts, %d triangles", len(parts), totalTris)
+	totalTris, brakeParts := 0, 0
+	for _, p := range carModel.parts {
+		totalTris += len(p.mesh.Indices) / 3
+		if p.isBrake {
+			brakeParts++
+			if p.isGlass {
+				t.Fatalf("brake light part must NOT be marked as cabin glass!")
+			}
+		}
+	}
+	if brakeParts == 0 {
+		t.Fatal("expected brake light sub-meshes on R32")
+	}
+	t.Logf("R32 GLB loaded: %d parts (%d brake lights), %d triangles, plate=%v", len(carModel.parts), brakeParts, totalTris, carModel.plateImg.Bounds())
 
 	coast := buildCoast()
 	if len(coast.mesh.Indices) == 0 || len(coast.seaMesh.Indices) == 0 {
 		t.Fatal("expected non-empty coast and sea meshes")
 	}
-	t.Logf("Coast built: %d coast verts, %d coast tris, total route %.2f km",
-		len(coast.mesh.Positions), len(coast.mesh.Indices)/3, routeTotalDistance()/1000.0)
+	treeCount := 0
+	for _, insts := range coast.veg.crownInsts {
+		treeCount += len(insts)
+	}
+	t.Logf("Coast built: %d terrain tris, %d instanced trees/shrubs, %d grass + %d flower tufts, route %.2f km",
+		len(coast.mesh.Indices)/3, treeCount, len(coast.meadow.grassInsts), len(coast.meadow.flowerInsts), routeTotalDistance()/1000.0)
 }
 
 func TestVehicle3DAutopilotAndStops(t *testing.T) {
