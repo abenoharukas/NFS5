@@ -1,0 +1,62 @@
+version: 1
+name: Nissan Skyline GT-R (BNR32)
+mass: 1430
+chassisHalfExtents: [0.88, 0.34, 2.22]
+chassisOffset: [0, 0.42, 0]
+engineForce: 10500
+reverseForce: 4500
+maxSpeed: 58
+maxReverseSpeed: 12
+brakeForce: 19000
+handbrakeGrip: 0.42
+maxSteerAngle: 28
+steerRate: 135
+drag: 0.36
+rollingResistance: 0.014
+rollInfluence: 0.12
+angularDamping: 0.55
+wheels:
+  - name: front-left
+    anchor: [-0.74, 0.02, -1.32]
+    radius: 0.33
+    restLength: 0.28
+    stiffness: 38000
+    damping: 4800
+    maxForce: 26000
+    friction: 1.45
+    drive: true
+    steer: true
+    brake: true
+  - name: front-right
+    anchor: [0.74, 0.02, -1.32]
+    radius: 0.33
+    restLength: 0.28
+    stiffness: 38000
+    damping: 4800
+    maxForce: 26000
+    friction: 1.45
+    drive: true
+    steer: true
+    brake: true
+  - name: rear-left
+    anchor: [-0.74, 0.02, 1.32]
+    radius: 0.33
+    restLength: 0.28
+    stiffness: 38000
+    damping: 4800
+    maxForce: 26000
+    friction: 1.5
+    drive: true
+    brake: true
+    handbrake: true
+  - name: rear-right
+    anchor: [0.74, 0.02, 1.32]
+    radius: 0.33
+    restLength: 0.28
+    stiffness: 38000
+    damping: 4800
+    maxForce: 26000
+    friction: 1.5
+    drive: true
+    brake: true
+    handbrake: true
