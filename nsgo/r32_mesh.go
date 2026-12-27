@@ -106,10 +106,10 @@ func loadR32Model() (*r32ModelData, error) {
 
 				switch matName {
 				case "car paint":
-					// Crisp Nissan 326 Crystal White with clearcoat-like gloss.
-					mat.BaseColor = math3d.Vec3{X: 0.86, Y: 0.875, Z: 0.89}
-					mat.Roughness = 0.22
-					mat.Metallic = 0.08
+					// Balanced Nissan 326 Crystal White so sunlit hood & bumper curves never clip to flat #FFFFFF.
+					mat.BaseColor = math3d.Vec3{X: 0.76, Y: 0.775, Z: 0.79}
+					mat.Roughness = 0.28
+					mat.Metallic = 0.04
 				case "cabin_glass":
 					isGlass = true
 					mat.BaseColor = math3d.Vec3{X: 0.05, Y: 0.08, Z: 0.11}
@@ -117,27 +117,23 @@ func loadR32Model() (*r32ModelData, error) {
 					mat.Metallic = 0.22
 				case "red glass":
 					isBrake = true
-					// Rich ruby tail light normally (visible even when not braking!).
 					mat.BaseColor = math3d.Vec3{X: 0.68, Y: 0.014, Z: 0.014}
-					mat.Emissive = math3d.Vec3{X: 0.22, Y: 0.005, Z: 0.005}
+					mat.Emissive = math3d.Vec3{X: 0.18, Y: 0.004, Z: 0.004}
 					mat.Roughness = 0.14
 				case "dark red glass":
 					isBrake = true
 					mat.BaseColor = math3d.Vec3{X: 0.42, Y: 0.009, Z: 0.009}
-					mat.Emissive = math3d.Vec3{X: 0.14, Y: 0.003, Z: 0.003}
+					mat.Emissive = math3d.Vec3{X: 0.11, Y: 0.002, Z: 0.002}
 					mat.Roughness = 0.16
 				case "orange glass":
-					mat.BaseColor = math3d.Vec3{X: 0.88, Y: 0.24, Z: 0.01}
-					mat.Emissive = math3d.Vec3{X: 0.08, Y: 0.02, Z: 0.0}
+					mat.BaseColor = math3d.Vec3{X: 0.85, Y: 0.24, Z: 0.01}
+					mat.Emissive = math3d.Vec3{X: 0.06, Y: 0.015, Z: 0.0}
 					mat.Roughness = 0.18
 				case "headlamp_lens":
 					isHeadlamp = true
-					mat.BaseColor = math3d.Vec3{X: 0.88, Y: 0.93, Z: 0.98}
-					mat.Emissive = math3d.Vec3{X: 0.65, Y: 0.62, Z: 0.54}
-					mat.Roughness = 0.08
 				case "numberplate.001":
 					isPlate = true
-					mat.BaseColor = math3d.Vec3{X: 0.94, Y: 0.94, Z: 0.92}
+					mat.BaseColor = math3d.Vec3{X: 0.90, Y: 0.90, Z: 0.88}
 					mat.Roughness = 0.45
 				}
 			}
@@ -188,6 +184,8 @@ func loadR32Model() (*r32ModelData, error) {
 		return nil, fmt.Errorf("load R32 GLB: no triangle primitives found")
 	}
 
+	// Keep original unshifted mesh positions in part.mesh for headlamp_lens (so in.pos.xy * 32767 matches r32.js!),
+	// while folding groundShift + turn + WorldMatrix into part.local!
 	groundShift := math3d.Mat4Identity()
 	if !math.IsInf(float64(minY), 0) && !math.IsNaN(float64(minY)) {
 		groundShift = math3d.Translate(math3d.Vec3{Y: -minY})

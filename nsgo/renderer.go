@@ -28,9 +28,10 @@ type renderer struct {
 	canopyMat *render3d.CustomMaterial
 	barkMat   *render3d.CustomMaterial
 	meadowMat *render3d.CustomMaterial
-	shadowMat *render3d.CustomMaterial
-	haloMat   *render3d.CustomMaterial
-	plateMat  *render3d.CustomMaterial
+	shadowMat   *render3d.CustomMaterial
+	haloMat     *render3d.CustomMaterial
+	headlampMat *render3d.CustomMaterial
+	plateMats   []*render3d.CustomMaterial
 
 	worldMesh  *render3d.GPUColoredMesh
 	shadowMesh *render3d.GPUMesh
@@ -53,11 +54,12 @@ type renderer struct {
 	// R32 GLB sub-meshes + cockpit + contact shadow + 4 additive brake halos
 	carMeshes  []*render3d.GPUMesh
 	carDraws   []*render3d.PBRDrawBuffer
-	hasPlate   bool
-	dashMesh   *render3d.GPUMesh
-	wheelRim   *render3d.GPUMesh
-	stripeMesh *render3d.GPUMesh
-	uvQuadMesh *render3d.GPUMesh
+	hasPlate      bool
+	dashMesh      *render3d.GPUMesh
+	wheelRim      *render3d.GPUMesh
+	stripeMesh    *render3d.GPUMesh
+	uvQuadMesh    *render3d.GPUMesh
+	haloQuadsMesh *render3d.GPUMesh
 	dashDraw   *render3d.PBRDrawBuffer
 	rimDraw    *render3d.PBRDrawBuffer
 	stripeDraw *render3d.PBRDrawBuffer
@@ -101,6 +103,33 @@ func unitUVQuadMesh() render3d.Mesh {
 	}
 }
 
+func fourBrakeHalosMesh() render3d.Mesh {
+	lamps := [4][2]float32{{-0.417, 2.215}, {-0.65, 2.195}, {0.417, 2.215}, {0.65, 2.195}}
+	const hs = float32(0.24)
+	var pos, norm []math3d.Vec3
+	var uvs []math3d.Vec2
+	var idx []uint32
+	for _, lp := range lamps {
+		cx, cy, cz := lp[0], float32(0.727), lp[1]
+		base := uint32(len(pos))
+		pos = append(pos,
+			math3d.Vec3{X: cx - hs, Y: cy - hs, Z: cz},
+			math3d.Vec3{X: cx + hs, Y: cy - hs, Z: cz},
+			math3d.Vec3{X: cx + hs, Y: cy + hs, Z: cz},
+			math3d.Vec3{X: cx - hs, Y: cy + hs, Z: cz},
+		)
+		norm = append(norm, math3d.Vec3{Z: 1}, math3d.Vec3{Z: 1}, math3d.Vec3{Z: 1}, math3d.Vec3{Z: 1})
+		uvs = append(uvs,
+			math3d.Vec2{X: 0, Y: 0},
+			math3d.Vec2{X: 1, Y: 0},
+			math3d.Vec2{X: 1, Y: 1},
+			math3d.Vec2{X: 0, Y: 1},
+		)
+		idx = append(idx, base, base+1, base+2, base+2, base+3, base)
+	}
+	return render3d.Mesh{Positions: pos, Normals: norm, UVs: uvs, Indices: idx}
+}
+
 func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 	if r.ready() {
 		return nil
@@ -110,15 +139,17 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("camera buffer: %w", err)
 	}
 	sunDir := math3d.Vec3{X: -0.55, Y: -0.83, Z: 0.5}.Norm()
+	// Physically calibrated LightRig for LitPBRWGSL (which does not divide Ambient by pi, unlike Three.js HemisphereLight!):
+	// Ambient ~ 0.34 + Directional 1.65 keeps white R32 paint in [0.28..0.88] with rich 3D creases and zero #FFFFFF blow-out!
 	rig := render3d.LightRig{
 		Ambient: render3d.AmbientLight{
-			Color:     math3d.Vec3{X: 0.62, Y: 0.78, Z: 0.92},
-			Intensity: 1.15,
+			Color:     math3d.Vec3{X: 0.56, Y: 0.68, Z: 0.82},
+			Intensity: 0.38,
 		},
 		Directional: []render3d.DirectionalLight{{
 			Direction: sunDir,
-			Color:     math3d.Vec3{X: 1.0, Y: 0.95, Z: 0.80},
-			Intensity: 2.75,
+			Color:     math3d.Vec3{X: 1.0, Y: 0.94, Z: 0.80},
+			Intensity: 1.65,
 		}},
 	}
 	lights, err := render3d.NewLightBuffer(cx, dev, rig, render3d.LightBufferOptions{Label: "nfs5.lights", Retained: true})
@@ -356,31 +387,50 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("halo mat: %w", err)
 	}
 
-	// 9. Textured Japanese license plate material (if embedded image decoded)
-	var plateMat *render3d.CustomMaterial
+	// 8b. Transparent clear headlamp glass + 4 round glowing daytime running lights (exact r32.js!)
+	headlampMat, err := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
+		Label:        "nfs5.headlamp.mat",
+		Language:     render3d.ShaderWGSL,
+		Source:       headlampShaderWGSL,
+		CameraLayout: cam.Layout(),
+		Params:       []render3d.ShaderParamDesc{{Name: "model", Kind: render3d.ParamMat4, Default: math3d.Mat4Identity()}},
+		Blend:        gpu.BlendAlpha(),
+		Cull:         gpu.CullNone,
+		DepthFormat:  gpu.FormatDepth24Plus,
+		DepthWrite:   &depthWriteOff,
+		Retained:     true,
+	})
+	if err != nil {
+		return fmt.Errorf("headlamp mat: %w", err)
+	}
+
+	// 9. Separate textured Japanese license plate materials per plate (front & rear) so uniform writes never collide!
+	var plateMats []*render3d.CustomMaterial
 	hasPlate := false
 	if r.carModel.plateImg != nil {
 		plateTex, e := render3d.UploadTexture(cx, dev, r.carModel.plateImg, render3d.TextureUpload{Label: "nfs5.plate", Retained: true})
 		if e == nil {
 			clampSamp, _ := render3d.NewGPUSampler(cx, dev, render3d.SamplerLinearClamp())
-			pm, e2 := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
-				Label:        "nfs5.plate.mat",
-				Language:     render3d.ShaderWGSL,
-				Source:       plateShaderWGSL,
-				CameraLayout: cam.Layout(),
-				Params: []render3d.ShaderParamDesc{
-					{Name: "model", Kind: render3d.ParamMat4, Default: math3d.Mat4Identity()},
-					{Name: "plate", Kind: render3d.ParamTexture},
-				},
-				Cull:        gpu.CullNone,
-				DepthFormat: gpu.FormatDepth24Plus,
-				Retained:    true,
-			})
-			if e2 == nil {
-				_ = pm.SetTexture("plate", plateTex, clampSamp)
-				plateMat = pm
-				hasPlate = true
+			for pIdx := 0; pIdx < 2; pIdx++ {
+				pm, e2 := render3d.NewCustomMaterial(cx, dev, render3d.CustomShaderDesc{
+					Label:        fmt.Sprintf("nfs5.plate.mat.%d", pIdx),
+					Language:     render3d.ShaderWGSL,
+					Source:       plateShaderWGSL,
+					CameraLayout: cam.Layout(),
+					Params: []render3d.ShaderParamDesc{
+						{Name: "model", Kind: render3d.ParamMat4, Default: math3d.Mat4Identity()},
+						{Name: "plate", Kind: render3d.ParamTexture},
+					},
+					Cull:        gpu.CullNone,
+					DepthFormat: gpu.FormatDepth24Plus,
+					Retained:    true,
+				})
+				if e2 == nil {
+					_ = pm.SetTexture("plate", plateTex, clampSamp)
+					plateMats = append(plateMats, pm)
+				}
 			}
+			hasPlate = len(plateMats) == 2
 		}
 	}
 
@@ -526,6 +576,10 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 	if err != nil {
 		return err
 	}
+	haloQuadsMesh, err := render3d.UploadMesh(cx, dev, fourBrakeHalosMesh(), render3d.MeshUpload{Label: "nfs5.halos4", Retained: true})
+	if err != nil {
+		return err
+	}
 	dashDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{BaseColor: math3d.Vec3{X: 0.08, Y: 0.09, Z: 0.11}, Roughness: 0.7})
 	if err != nil {
 		return err
@@ -552,12 +606,12 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 	r.carPipe = carPipe
 	r.skyMat, r.seaMat, r.worldMat = skyMat, seaMat, worldMat
 	r.canopyMat, r.barkMat, r.meadowMat = canopyMat, barkMat, meadowMat
-	r.shadowMat, r.haloMat, r.plateMat, r.hasPlate = shadowMat, haloMat, plateMat, hasPlate
+	r.shadowMat, r.haloMat, r.headlampMat, r.plateMats, r.hasPlate = shadowMat, haloMat, headlampMat, plateMats, hasPlate
 	r.worldMesh, r.shadowMesh, r.skyMesh, r.seaMesh, r.dummyDraw = worldMesh, shadowMesh, skyMesh, seaMesh, dummyDraw
 	r.crownMeshes, r.trunkMeshes, r.crownInstBuf, r.trunkInstBuf = crownMeshes, trunkMeshes, crownInstBuf, trunkInstBuf
 	r.grassMesh, r.flowerMesh, r.grassInstBuf, r.flowerInstBuf = grassMesh, flowerMesh, grassInstBuf, flowerInstBuf
 	r.carMeshes, r.carDraws = carMeshes, carDraws
-	r.dashMesh, r.wheelRim, r.stripeMesh, r.uvQuadMesh = dashMesh, wheelRim, stripeMesh, uvQuadMesh
+	r.dashMesh, r.wheelRim, r.stripeMesh, r.uvQuadMesh, r.haloQuadsMesh = dashMesh, wheelRim, stripeMesh, uvQuadMesh, haloQuadsMesh
 	r.dashDraw, r.rimDraw, r.stripeDraw = dashDraw, rimDraw, stripeDraw
 	return nil
 }
@@ -716,12 +770,16 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 		r.lights.Bind(pass)
 		pass.SetBindGroup(render3d.ShadowGroup, r.shadowMap.BindGroup())
 
-		var plateIndices []int
+		var plateIndices, headlampIndices []int
 		for i, part := range r.carModel.parts {
 			if !r.carMeshes[i].Valid() || !r.carDraws[i].Valid() {
 				continue
 			}
 			if part.isGlass && cs.inside {
+				continue
+			}
+			if part.isHeadlamp {
+				headlampIndices = append(headlampIndices, i)
 				continue
 			}
 			if part.isPlate && r.hasPlate {
@@ -769,30 +827,43 @@ func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera)
 			r.stripeMesh.Draw(pass)
 		}
 
-		// Textured Japanese license plates ("品川 33 / ぬ 32-90").
+		// Both front AND rear textured Japanese license plates ("品川 33 / ぬ 32-90"), each with its own uniform buffer!
 		if r.hasPlate && len(plateIndices) > 0 {
-			pass.SetPipeline(r.plateMat.Pipeline())
+			pass.SetPipeline(r.plateMats[0].Pipeline())
 			pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
-			for _, idx := range plateIndices {
-				_ = r.plateMat.SetMat4("model", chassis.Mul(r.carModel.parts[idx].local))
-				_ = r.plateMat.Sync(dev)
-				r.plateMat.Bind(pass)
+			for slot, idx := range plateIndices {
+				if slot >= len(r.plateMats) {
+					break
+				}
+				pm := r.plateMats[slot]
+				_ = pm.SetMat4("model", chassis.Mul(r.carModel.parts[idx].local))
+				_ = pm.Sync(dev)
+				pm.Bind(pass)
 				r.carMeshes[idx].Draw(pass)
 			}
 		}
 
-		// Four iconic R32 additive radial red brake halos when braking (r32.js:63-81).
-		if cs.braking && !cs.inside && r.uvQuadMesh.Valid() {
-			lamps := [4][2]float32{{-0.417, 2.215}, {-0.65, 2.195}, {0.417, 2.215}, {0.65, 2.195}}
+		// Transparent clear glass headlamps + 4 round warm-white running lights (exact r32.js)!
+		if !cs.inside && len(headlampIndices) > 0 {
+			idx := headlampIndices[0]
+			_ = r.headlampMat.SetMat4("model", chassis.Mul(r.carModel.parts[idx].local))
+			_ = r.headlampMat.Sync(dev)
+			pass.SetPipeline(r.headlampMat.Pipeline())
+			pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
+			r.headlampMat.Bind(pass)
+			for _, hIdx := range headlampIndices {
+				r.carMeshes[hIdx].Draw(pass)
+			}
+		}
+
+		// Four iconic R32 additive radial red brake halos in a single batched mesh draw!
+		if cs.braking && !cs.inside && r.haloQuadsMesh.Valid() {
+			_ = r.haloMat.SetMat4("model", chassis)
+			_ = r.haloMat.Sync(dev)
 			pass.SetPipeline(r.haloMat.Pipeline())
 			pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
-			for _, lp := range lamps {
-				m := chassis.Mul(math3d.TRS(math3d.Vec3{X: lp[0], Y: 0.727, Z: lp[1]}, math3d.QuatIdentity(), math3d.Vec3{X: 0.48, Y: 0.48, Z: 1}))
-				_ = r.haloMat.SetMat4("model", m)
-				_ = r.haloMat.Sync(dev)
-				r.haloMat.Bind(pass)
-				r.uvQuadMesh.Draw(pass)
-			}
+			r.haloMat.Bind(pass)
+			r.haloQuadsMesh.Draw(pass)
 		}
 	}
 

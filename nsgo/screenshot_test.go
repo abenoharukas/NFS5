@@ -61,3 +61,36 @@ func TestCaptureNSGoScreenshots(t *testing.T) {
 	g.tourTime = 232
 	save("nsgo-tour-village.png")
 }
+
+func TestCaptureFrontCloseup(t *testing.T) {
+	if os.Getenv("NFS5_FRONT") == "" {
+		t.Skip("set NFS5_FRONT=1 to render front closeup check")
+	}
+	var g *nfs5Game
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return rootWithHook(cx, func(inst *nfs5Game) { g = inst })
+	}, nsgotest.Size(640, 360), nsgotest.Idiom(core.IdiomDesktop), nsgotest.ManualFrames())
+
+	g.openAutoDemo()
+	g.filmView = 3 // 车头特写 — exact camera from user's screenshot!
+	g.filmTime = 1.2
+	g.filmPlaying = false
+	app.Advance(16 * time.Millisecond)
+	if errMsg := g.errText.GetUntracked(); errMsg != "" {
+		t.Fatalf("GPU error: %s", errMsg)
+	}
+	img, err := app.GPUReadPixels("nfs5-view")
+	if err != nil {
+		t.Fatalf("GPUReadPixels: %v", err)
+	}
+	out := filepath.Join("..", "screenshots", "nsgo-r32-front.png")
+	f, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := png.Encode(f, img); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("saved nsgo-r32-front.png (%dx%d)", img.Bounds().Dx(), img.Bounds().Dy())
+}

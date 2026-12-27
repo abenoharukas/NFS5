@@ -45,6 +45,7 @@ type nfs5Game struct {
 	filmTitle    string
 	filmTime     float64
 	filmPlaying  bool
+	filmDragging bool
 	filmView     int
 	demoCached   *replayTape
 
@@ -380,7 +381,7 @@ func (g *nfs5Game) tickCinema() {
 	if g.actions.JustPressed("steerRight") {
 		g.seekFilm(g.filmTime + 5)
 	}
-	if g.film != nil && g.filmPlaying {
+	if g.film != nil && g.filmPlaying && !g.filmDragging {
 		g.filmTime = math.Min(g.film.Duration, g.filmTime+stepDur.Seconds())
 		if g.filmTime >= g.film.Duration {
 			g.filmPlaying = false
@@ -458,7 +459,7 @@ func (g *nfs5Game) onFrame(frame *gpu.Frame) {
 		if fr.HasStopped {
 			fade = math.Min(1.0, math.Max(0, (g.film.Duration-g.filmTime)/0.7))
 		}
-		g.audio.update(fr.RPM, fr.Load, fr.Speed, fr.Contact, inside, g.filmPlaying, gain*fade)
+		g.audio.update(fr.RPM, fr.Load, fr.Speed, fr.Contact, inside, g.filmPlaying && !g.filmDragging, gain*fade)
 		g.renderer.draw(frame, renderCarState{
 			pos:       fr.Pos,
 			rot:       fr.Rot,
@@ -849,9 +850,19 @@ func (g *nfs5Game) cinemaHUD() core.Node {
 						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 12},
 						Children: []core.Node{
 							core.Text{ContentFunc: g.filmTimeLb.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 13}},
-							seekableTimeline(g.filmPct, 520, func(frac float64) {
-								if g.film != nil {
-									g.seekFilm(frac * g.film.Duration)
+							timelineSlider("回放时间", g.filmPct, func(frac float64, dragging bool) {
+								if g.film == nil {
+									return
+								}
+								g.filmDragging = dragging
+								g.filmTime = clamp64(frac*g.film.Duration, 0, g.film.Duration)
+								g.filmPct.Set(float32(frac))
+								g.filmTimeLb.Set(formatTimeMS(g.filmTime))
+								fr := g.film.sample(g.filmTime)
+								g.filmLocText.Set(fmt.Sprintf("%s　%d km/h", routeDistrict(fr.S), int(math.Round(fr.Speed*3.6))))
+								if !dragging && g.filmTime >= g.film.Duration {
+									g.filmPlaying = false
+									g.transportLbl.Set("重播")
 								}
 							}),
 							core.Text{ContentFunc: g.filmDurLb.Get, Style: core.Style{Color: core.RGB(0xfff0d4), FontSize: 13}},
@@ -934,8 +945,9 @@ func (g *nfs5Game) tourHUD() core.Node {
 						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14},
 						Children: []core.Node{
 							core.Text{ContentFunc: g.tourMeterLb.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 12}},
-							seekableTimeline(g.tourPct, 520, func(frac float64) {
-								g.tourTime = frac * routeDuration
+							timelineSlider("路线位置", g.tourPct, func(frac float64, _ bool) {
+								g.tourTime = clamp64(frac*routeDuration, 0, routeDuration)
+								g.tourPct.Set(float32(frac))
 							}),
 							core.Text{Content: "8.98 km", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 12}},
 						},
@@ -975,27 +987,51 @@ func rpmBar(pct *core.Signal[float32], red *core.Signal[bool], width float32) co
 	return progressBar(pct, width, col)
 }
 
-func seekableTimeline(pct *core.Signal[float32], width float32, onSeek func(float64)) core.Node {
-	// 10 clickable segments across the timeline for instant scrubbing without native slider friction.
-	const segs = 20
-	segW := width / segs
-	btns := make([]core.Node, segs)
-	for i := 0; i < segs; i++ {
-		frac := (float64(i) + 0.5) / segs
-		btns[i] = base.Button{
-			Label:   fmt.Sprintf("seek-%d", i),
-			OnPress: func(core.PressEvent) { onSeek(frac) },
-			Style:   core.Style{Width: core.Pt(core.Points(segW)), Height: core.Pt(18)},
-		}
-	}
-	return core.View{
-		Style: core.Style{Width: core.Pt(core.Points(width)), Height: core.Pt(18), JustifyContent: core.JustifyCenter},
-		Children: []core.Node{
-			progressBar(pct, width, 0xffcf85),
-			core.View{
-				Style:    core.Style{Position: core.Absolute, Top: core.Pt(0), Left: core.Pt(0), Direction: core.Row},
-				Children: btns,
-			},
+// timelineSlider uses NSGo's native base.Slider with a visible 16x16 ivory round thumb handle,
+// warm gold range fill, full-width flex stretching, and continuous click/drag scrubbing!
+func timelineSlider(label string, pct *core.Signal[float32], onScrub func(frac float64, dragging bool)) core.Node {
+	return base.Slider{
+		Label: label,
+		Min:   func() float64 { return 0 },
+		Max:   func() float64 { return 1 },
+		Step:  func() float64 { return 0 },
+		Value: func() base.SliderValue { return base.SingleValue(float64(pct.Get())) },
+		OnChange: func(v base.SliderValue) {
+			onScrub(clamp64(v.End, 0, 1), true)
+		},
+		OnChangeEnd: func(v base.SliderValue) {
+			onScrub(clamp64(v.End, 0, 1), false)
+		},
+		Style: core.Style{
+			FlexGrow:   1,
+			FlexShrink: core.Shrink(1),
+			Direction:  core.Row,
+			AlignItems: core.AlignCenter,
+			Height:     core.Pt(36),
+		},
+		TrackStyle: core.Style{
+			FlexGrow:   1,
+			FlexShrink: core.Shrink(1),
+			Height:     core.Pt(36),
+			Direction:  core.Row,
+			AlignItems: core.AlignCenter,
+		},
+		IndicatorStyle: core.Style{
+			FlexGrow:     1,
+			FlexShrink:   core.Shrink(1),
+			Height:       core.Pt(4),
+			Background:   core.RGBA(0xffffff, 0.50),
+			CornerRadius: 2,
+		},
+		RangeStyle: core.Style{
+			Background:   core.RGB(0xffcf85),
+			CornerRadius: 2,
+		},
+		ThumbStyle: core.Style{
+			Width:        core.Pt(16),
+			Height:       core.Pt(16),
+			CornerRadius: 8,
+			Background:   core.RGB(0xfffff0),
 		},
 	}
 }

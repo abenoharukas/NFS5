@@ -511,7 +511,56 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 	let tex = textureSample(plate, plate_sampler, in.uv).rgb;
 	let n = normalize(in.normal);
 	let sunDir = normalize(vec3<f32>(0.55, 0.83, -0.5));
-	let shade = 0.62 + 0.58 * max(0.0, dot(n, sunDir));
+	let shade = 0.42 + 0.46 * max(0.0, dot(n, sunDir));
 	return vec4<f32>(pow(max(tex * shade, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), 1.0);
+}
+`
+
+// Exact 1:1 WGSL port of r32.js runningLight(lens) + transparent clear headlamp glass!
+const headlampShaderWGSL = `
+struct VertexIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+}
+
+struct VertexOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) lensXY: vec2<f32>,
+	@location(1) world_pos: vec3<f32>,
+	@location(2) normal: vec3<f32>,
+}
+
+@vertex
+fn vs_main(in: VertexIn) -> VertexOut {
+	var out: VertexOut;
+	let wp = material.model * vec4<f32>(in.pos, 1.0);
+	out.lensXY = in.pos.xy * 32767.0;
+	out.world_pos = wp.xyz;
+	out.normal = normalize((material.model * vec4<f32>(in.normal, 0.0)).xyz);
+	out.clip = camera.view_proj * wp;
+	return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+	let p = vec2<f32>(abs(in.lensXY.x), in.lensXY.y);
+	let inner = length(p - vec2<f32>(6230.0, -1470.0)) / 545.0;
+	let outer = length(p - vec2<f32>(7880.0, -1465.0)) / 570.0;
+	let r = min(inner, outer);
+	let aa = clamp(fwidth(r), 0.035, 0.45);
+	let rim = 1.0 - smoothstep(0.94 - aa, 1.0 + aa, r);
+	let core = exp(-3.2 * r * r);
+	let glow = exp(-1.9 * r * r);
+	let lampA = min(1.0, rim * (0.57 + 0.45 * core) + 0.42 * glow);
+	let lampCol = vec3<f32>(1.0, 0.965 + 0.035 * core, 0.85 + 0.15 * core);
+
+	// Subtle clear glass Fresnel tint around the glowing round lamps.
+	let v = normalize(camera.eye.xyz - in.world_pos);
+	let fres = pow(1.0 - clamp(abs(dot(normalize(in.normal), v)), 0.0, 1.0), 3.0);
+	let glassA = 0.14 + 0.24 * fres;
+	let a = max(glassA, lampA);
+	let rgb = mix(vec3<f32>(0.72, 0.82, 0.92), lampCol, clamp(lampA / max(a, 0.001), 0.0, 1.0));
+	return vec4<f32>(rgb, a);
 }
 `
