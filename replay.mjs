@@ -34,121 +34,201 @@ export function recording(initial){
   return {capture,review}
 }
 
-// 54 curated roadside tripods [station, lateral, height] (~every 155 m) so pre-staged
-// fixed shots ("远弯预置" + "定点空镜") dominate >85% of the film: ~2s empty scenic frame
-// with distant approaching engine roar, then the R32 enters frame and blasts past!
-const tripods=[
-  [-3930,-4.3,1.15],[-3775,4.3,2.5],[-3620,-4.4,1.7],[-3465,4.4,3.0],
-  [-3310,-4.3,2.1],[-3155,4.4,3.3],[-3000,-4.4,1.8],[-2845,4.3,2.8],
-  [-2690,-4.3,3.4],[-2535,4.3,2.3],[-2385,-4.3,1.9],[-2235,-4.1,1.35],
-  [-2085,4.1,1.55],[-1930,-4.4,2.6],[-1775,4.4,3.0],[-1620,-4.3,1.6],
-  [-1465,4.4,2.7],[-1310,-4.4,1.8],[-1155,4.4,2.5],[-1000,-4.4,1.7],
-  [-845,4.4,3.4],[-690,-4.3,2.2],[-535,4.3,2.9],[-380,-4.3,2.0],
-  [-225,4.3,2.7],[-75,-4.3,2.3],[75,-4.2,1.4],[225,4.1,1.9],
-  [375,4.1,1.5],[525,-4.2,2.0],[680,4.3,2.3],[835,-4.4,1.25],
-  [990,4.4,2.8],[1145,-4.3,1.9],[1300,4.3,2.4],[1455,-4.3,2.5],
-  [1610,4.4,2.1],[1765,-4.4,1.8],[1920,4.3,2.7],[2075,-4.3,2.2],
-  [2230,4.4,3.0],[2385,-4.4,1.9],[2540,4.3,2.8],[2695,-4.3,1.5],
-  [2850,4.4,2.6],[3005,-4.4,1.4],[3160,4.3,2.9],[3315,-4.3,2.2],
-  [3470,4.4,3.1],[3625,-4.3,1.6],[3780,4.3,2.4],[3940,-4.3,1.8],
-  [4110,4.3,2.3],[4285,-4.3,1.45]
-]
+const onboardSequence=['车内','车头特写','侧后特写']
 
-const onboardSequence=['车内','车头特写','侧后特写','追随','领航','俯拍']
-
-function sampleAtTime(samples,goal){
+function findSampleIndex(samples,goal){
   let lo=0,hi=samples.length-1
   while(hi-lo>1){
     const mid=(lo+hi)>>1
     if(samples[mid].time<=goal)lo=mid
     else hi=mid
   }
-  return samples[hi]
+  return hi
 }
 
-function cut(samples){
-  const shots=[]
-  let cursor=0,index=0,fixedRun=0
-  function fillOnboard(until){
-    if(until-cursor<.4)return
-    const count=Math.max(1,Math.round((until-cursor)/3.4))
-    for(let i=0;i<count;i++){
-      shots.push({start:cursor+(until-cursor)*i/count,name:onboardSequence[index++%onboardSequence.length]})
-    }
-    cursor=until
-    fixedRun=0
-  }
-  for(const tripod of tripods){
-    const at=samples.findIndex(frame=>frame.s>=tripod[0])
-    if(at<=2)continue
-    const pass=samples[at]
-    if(pass.speed<5.5)continue
-    if(fixedRun>=7&&pass.time-cursor>6.5)fillOnboard(cursor+2.5)
+function framePos(fr){
+  return [x(fr.s)+fr.offset,y(fr.s),-fr.s]
+}
 
-    const [station,lat,height]=tripod
-    const camX=x(station)+lat,camY=y(station)+height,camZ=-station
-    const earlyT=pass.time-2.85,appearT=pass.time-.90
-    const endBendT=Math.min(samples.at(-1).time,pass.time+1.45)
-    const minPrevEnd=shots.length?Math.max(shots.at(-1).start+3.3,cursor-1.15):cursor
-    let usedBend=false
+function pointInFixedFrustum(camPos,look,vfovDeg,aspect,pt){
+  let fx=look[0]-camPos[0],fy=look[1]-camPos[1],fz=look[2]-camPos[2]
+  const fl=Math.hypot(fx,fy,fz)
+  if(fl<1e-6)return false
+  fx/=fl;fy/=fl;fz/=fl
+  let rx=-fz,ry=0,rz=fx
+  const rl=Math.hypot(rx,rz)
+  if(rl<1e-6)return false
+  rx/=rl;rz/=rl
+  const ux=ry*fz-rz*fy,uy=rz*fx-rx*fz,uz=rx*fy-ry*fx
+  const dx=pt[0]-camPos[0],dy=(pt[1]+.45)-camPos[1],dz=pt[2]-camPos[2]
+  const depth=dx*fx+dy*fy+dz*fz
+  if(depth<=.15)return false
+  const tanV=Math.tan(vfovDeg*Math.PI/360)
+  const tanH=tanV*aspect
+  const nx=Math.abs((dx*rx+dy*ry+dz*rz)/(depth*tanH))
+  const ny=Math.abs((dx*ux+dy*uy+dz*uz)/(depth*tanV))
+  return nx<=1&&ny<=1
+}
 
-    if(earlyT>=minPrevEnd&&earlyT>=samples[0].time+.2){
-      const earlyFr=sampleAtTime(samples,earlyT)
-      const appearFr=sampleAtTime(samples,appearT)
-      const ex=x(earlyFr.s)+earlyFr.offset-camX,ez=-earlyFr.s-camZ
-      const ax=x(appearFr.s)+appearFr.offset-camX,az=-appearFr.s-camZ
-      const bEarly=Math.atan2(ex,-ez),bAppear=Math.atan2(ax,-az)
-      let diff=bEarly-bAppear
-      while(diff>Math.PI)diff-=2*Math.PI
-      while(diff<-Math.PI)diff+=2*Math.PI
+// Four distinct 100%-locked fixed-tripod styles rotating without back-to-back repetition:
+// 0 = 正面候车 (front oncoming), 1 = 侧面横掠 (side profile), 2 = 斜前候车 (3/4 front-side), 3 = 顺向空镜 (rear fly-by)
+function buildFixedCandidate(samples,passIdx,kind,sideSign,minStart){
+  const pass=samples[passIdx]
+  const s=pass.s
+  const inGallery=s>-2315&&s<-2005
+  const inVillage=s>295&&s<550
+  if(inVillage&&sideSign<0)sideSign=1
+  const aspect=16/9
+  const endAll=samples.at(-1).time
 
-      if(Math.abs(diff)>=.13&&station-appearFr.s>12){
-        const holdVFOV=18,halfHFOV=.275
-        const sign=diff>0?-1:1
-        const bias=Math.max(.15,halfHFOV*1.12-Math.abs(diff)*.55)
-        const aimBearing=bAppear+sign*bias
-        const distXZ=Math.hypot(ax,az)
-        const holdAim=[camX+Math.sin(aimBearing)*distXZ,y(appearFr.s)+.83,camZ-Math.cos(aimBearing)*distXZ]
-        const checkFr=sampleAtTime(samples,earlyT+1.05)
-        const bCheck=Math.atan2(x(checkFr.s)+checkFr.offset-camX,-(-checkFr.s-camZ))
-        let dCheck=Math.abs(bCheck-aimBearing)
-        if(dCheck>Math.PI)dCheck=2*Math.PI-dCheck
-        if(dCheck>halfHFOV*.95){
-          let startT=earlyT
-          if(startT-cursor>3.8)fillOnboard(startT)
-          else if(!shots.length)startT=0
-          shots.push({start:startT,name:'远弯预置',tripod,hold:{aim:holdAim,time:appearT,fov:holdVFOV}})
-          cursor=endBendT
-          fixedRun++
-          usedBend=true
+  if(kind===0){
+    const startT=pass.time-2.15
+    if(startT<minStart||pass.time+.35>endAll)return null
+    const appearP=framePos(samples[findSampleIndex(samples,pass.time-.42)])
+    const earlyP=framePos(samples[findSampleIndex(samples,startT+1.10)])
+    const lat=sideSign*(inGallery?4.05:4.50)
+    const h=sideSign<0&&!inGallery?1.65:1.12
+    const camPos=[x(s)+lat,y(s)+h,-s]
+    const fov=23
+    const lookS=s-14
+    const candidates=[
+      [x(lookS)-sideSign*2.8,y(lookS)+.52,-lookS],
+      [x(lookS)-sideSign*4.2,y(lookS)+.52,-lookS],
+      [appearP[0]-sideSign*3.4,appearP[1]+.52,appearP[2]],
+      [appearP[0]+sideSign*3.4,appearP[1]+.52,appearP[2]],
+      [appearP[0]-sideSign*6.0,appearP[1]+.52,appearP[2]],
+      [appearP[0]+sideSign*6.0,appearP[1]+.52,appearP[2]]
+    ]
+    for(const look of candidates){
+      if(!pointInFixedFrustum(camPos,look,fov,aspect,earlyP)&&pointInFixedFrustum(camPos,look,fov,aspect,appearP)){
+        return {
+          shot:{start:startT,name:'正面候车',tripod:[s,lat,h],fixed:{look,fov}},
+          endT:Math.min(endAll,pass.time+.38)
         }
       }
     }
-    if(usedBend)continue
-
-    const flyStartT=pass.time-2.05
-    const flyEndT=Math.min(samples.at(-1).time,pass.time+2.35)
-    if(flyStartT<cursor-.25||flyEndT-Math.max(cursor,flyStartT)<2.8)continue
-    let startT=Math.max(cursor,flyStartT)
-    if(startT-cursor>3.8)fillOnboard(startT)
-    else if(!shots.length&&pass.time<=4.5)startT=0
-
-    const lookAhead=station>-2300&&station<-2020?26:36
-    const lookS=Math.min(routeEnd+40,station+lookAhead)
+  }else if(kind===1){
+    if(inGallery)return null
+    const startT=pass.time-2.05
+    if(startT<minStart||pass.time+.95>endAll)return null
+    const inMeadow=s>1180&&s<1920
+    const inAlpine=s<=-2450
+    let useSide=sideSign,lat=11,h=2.35,fov=33
+    if(inAlpine){
+      lat=useSide*6.0;h=1.90;fov=38
+    }else if(!inMeadow){
+      useSide=1;lat=11.0;h=2.45
+    }else{
+      lat=useSide*10.4;h=2.25
+    }
+    const camPos=[x(s)+lat,y(s)+h,-s]
+    const lookS=s-2.5
+    const look=[x(lookS)-useSide*2.5,y(lookS)+.82,-lookS]
+    const earlyP=framePos(samples[findSampleIndex(samples,startT+1.15)])
+    const passP=framePos(samples[findSampleIndex(samples,pass.time)])
+    if(!pointInFixedFrustum(camPos,look,fov,aspect,earlyP)&&pointInFixedFrustum(camPos,look,fov,aspect,passP)){
+      return {
+        shot:{start:startT,name:'侧面横掠',tripod:[s,lat,h],fixed:{look,fov}},
+        endT:Math.min(endAll,pass.time+.95)
+      }
+    }
+  }else if(kind===2){
+    const startT=pass.time-2.15
+    if(startT<minStart||pass.time+.75>endAll)return null
+    let lat=sideSign<0?-5.15:5.85
+    if(inGallery)lat=sideSign*4.15
+    const h=inGallery?1.35:1.65
+    const camPos=[x(s)+lat,y(s)+h,-s]
+    const lookS=s-11
+    const fov=30
+    for(const crossBias of [-sideSign*4.5,-sideSign*7.5,sideSign*3.5,-sideSign*10.5]){
+      const look=[x(lookS)+crossBias,y(lookS)+.78,-lookS]
+      const earlyP=framePos(samples[findSampleIndex(samples,startT+1.10)])
+      const appearP=framePos(samples[findSampleIndex(samples,pass.time-.28)])
+      if(!pointInFixedFrustum(camPos,look,fov,aspect,earlyP)&&pointInFixedFrustum(camPos,look,fov,aspect,appearP)){
+        return {
+          shot:{start:startT,name:'斜前候车',tripod:[s,lat,h],fixed:{look,fov}},
+          endT:Math.min(endAll,pass.time+.75)
+        }
+      }
+    }
+  }else if(kind===3){
+    const startT=pass.time-2.05
+    if(startT<minStart||pass.time+1.85>endAll)return null
+    const lat=sideSign*4.35
+    const h=!inGallery&&sideSign>0?2.15:1.55
+    const camPos=[x(s)+lat,y(s)+h,-s]
+    const lookAhead=inGallery?25:36
+    const lookS=Math.min(routeEnd+40,s+lookAhead)
     let biasX=-lat*.25
-    if(station>-220&&station<90)biasX+=5.5
-    else if(station>3180&&station<3300)biasX+=4.5
-    const fixedLook=[x(lookS)+biasX,y(lookS)+1.05,-lookS]
-    shots.push({start:startT,name:'定点空镜',tripod,fixed:{look:fixedLook,fov:38}})
-    cursor=flyEndT
-    fixedRun++
+    if(s>-220&&s<90)biasX+=5.5
+    else if(s>3180&&s<3300)biasX+=4.5
+    const look=[x(lookS)+biasX,y(lookS)+1.0,-lookS]
+    const fov=38
+    const earlyP=framePos(samples[findSampleIndex(samples,startT+1.15)])
+    const afterP=framePos(samples[findSampleIndex(samples,pass.time+.45)])
+    if(!pointInFixedFrustum(camPos,look,fov,aspect,earlyP)&&pointInFixedFrustum(camPos,look,fov,aspect,afterP)){
+      return {
+        shot:{start:startT,name:'顺向空镜',tripod:[s,lat,h],fixed:{look,fov}},
+        endT:Math.min(endAll,pass.time+1.85)
+      }
+    }
   }
-  const end=samples.at(-1).time
+  return null
+}
+
+function cut(samples){
+  if(!samples.length)return [{start:0,name:'追随'}]
+  const shots=[]
+  let cursor=0,onboardIdx=0,fixedRun=0,lastKind=-1,sideToggle=-1
+  const cycle=[0,1,2,0,3,1,2]
+  let cyclePos=0
+  function fillOnboard(until){
+    if(until-cursor<.45)return
+    shots.push({start:cursor,name:onboardSequence[onboardIdx++%onboardSequence.length]})
+    cursor=until
+    fixedRun=0
+    lastKind=-1
+  }
+  const endAll=samples.at(-1).time
+  while(cursor<endAll-3.2){
+    if(fixedRun>=8&&cursor+5.5<endAll){
+      fillOnboard(cursor+2.3)
+      continue
+    }
+    const targetPassT=shots.length?cursor+2.18:Math.min(endAll*.5,2.4)
+    let passIdx=findSampleIndex(samples,targetPassT)
+    while(passIdx<samples.length-1&&samples[passIdx].speed<6&&samples[passIdx].time<3.5)passIdx++
+    if(passIdx>=samples.length-2||samples[passIdx].s>=routeEnd-5)break
+
+    let placed=false
+    for(let attempt=0;attempt<cycle.length;attempt++){
+      const kind=cycle[(cyclePos+attempt)%cycle.length]
+      if(kind===lastKind)continue
+      for(const side of [sideToggle,-sideToggle]){
+        const cand=buildFixedCandidate(samples,passIdx,kind,side,cursor-.05)
+        if(cand){
+          cand.shot.start=shots.length?cursor:0
+          shots.push(cand.shot)
+          cursor=cand.endT
+          lastKind=kind
+          sideToggle=-side
+          cyclePos=(cyclePos+attempt+1)%cycle.length
+          fixedRun++
+          placed=true
+          break
+        }
+      }
+      if(placed)break
+    }
+    if(!placed)fillOnboard(Math.min(endAll,cursor+2.0))
+  }
   const finish=samples.at(-1).finishTime
-  if(finish!=null&&end>cursor){
-    if(finish-cursor>1.2)fillOnboard(finish)
-    shots.push({start:Math.max(cursor,finish),name:'追随'})
-  }else if(!shots.length||end-cursor>1)fillOnboard(end)
+  if(finish!=null&&endAll>cursor){
+    shots.push({start:cursor,name:'侧后特写'})
+  }else if(!shots.length){
+    shots.push({start:0,name:'追随'})
+  }
   return shots
 }
 

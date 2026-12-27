@@ -133,37 +133,46 @@ func TestReplayDirectorAndEngineAudio(t *testing.T) {
 	if demo == nil || demo.Duration < 200 {
 		t.Fatalf("expected full ~4:46 demonstration tape, got dur=%.1fs", demo.Duration)
 	}
-	tripodCount, holdCount, flybyCount := 0, 0, 0
+	tripodCount := 0
+	counts := map[string]int{}
 	fixedSeconds := 0.0
 	verifiedReveal := 0
+	lastFixedName := ""
 	for i, sh := range demo.Shots {
 		endT := demo.Duration
 		if i+1 < len(demo.Shots) {
 			endT = demo.Shots[i+1].Start
 		}
 		dur := endT - sh.Start
+		counts[sh.Name]++
 		if sh.HasTrip {
+			if sh.Name == lastFixedName {
+				t.Fatalf("shot %d repeated consecutive fixed camera angle %q at %.1fs!", i, sh.Name, sh.Start)
+			}
+			lastFixedName = sh.Name
 			tripodCount++
 			fixedSeconds += dur
+		} else {
+			lastFixedName = ""
 		}
-		if sh.HasHold {
-			holdCount++
-		}
-		if sh.FixedFlyby {
-			flybyCount++
-		}
-		if sh.HasTrip && dur >= 3.2 {
-			// At +0.9s into the shot: car MUST be off-screen while approaching engine sound is clearly audible!
-			fEarly := demo.sample(sh.Start + 0.9)
+		if sh.HasTrip && dur >= 2.5 {
+			// At +0.95s into the shot: car MUST be off-screen while approaching engine sound is clearly audible!
+			fEarly := demo.sample(sh.Start + 0.95)
 			camE, gainE, dopE, _ := directReplayCamera(fEarly, sh, 16.0/9.0)
 			offScreenEarly := !isInCameraFrustum(camE, fEarly.Pos)
 			if gainE < 0.18 {
 				t.Fatalf("shot %d (%s @ %.1fs) engine gain too quiet during unseen approach: %.3f", i, sh.Name, sh.Start, gainE)
 			}
-			// At +2.35s into the shot: car MUST have entered the frame!
-			fAppear := demo.sample(math.Min(endT-0.2, sh.Start+2.35))
-			camA, _, _, _ := directReplayCamera(fAppear, sh, 16.0/9.0)
-			onScreenLater := isInCameraFrustum(camA, fAppear.Pos)
+			// Between +1.45s and endT: car MUST enter the locked camera frame!
+			onScreenLater := false
+			for probe := sh.Start + 1.45; probe <= endT-0.05; probe += 0.08 {
+				fp := demo.sample(probe)
+				camP, _, _, _ := directReplayCamera(fp, sh, 16.0/9.0)
+				if isInCameraFrustum(camP, fp.Pos) {
+					onScreenLater = true
+					break
+				}
+			}
 			if offScreenEarly && onScreenLater && dopE > 1.0 {
 				verifiedReveal++
 			}
@@ -171,9 +180,21 @@ func TestReplayDirectorAndEngineAudio(t *testing.T) {
 	}
 	fixedRatio := float64(tripodCount) / float64(len(demo.Shots)) * 100.0
 	fixedTimeRatio := fixedSeconds / demo.Duration * 100.0
-	if fixedRatio < 65.0 || fixedTimeRatio < 70.0 {
-		t.Fatalf("expected fixed pre-staged shots to dominate (>=65%% count, >=70%% time), got %.1f%% count, %.1f%% time", fixedRatio, fixedTimeRatio)
+	if fixedRatio < 80.0 || fixedTimeRatio < 80.0 {
+		t.Fatalf("expected fixed pre-staged shots to dominate (>=80%% count & time), got %.1f%% count, %.1f%% time", fixedRatio, fixedTimeRatio)
 	}
-	t.Logf("Full B-demo cinema tape: %.1fs, %d shots -> %d pre-staged fixed (%.1f%% count, %.1f%% screen time: %d 远弯预置 + %d 定点空镜), verified=%d",
-		demo.Duration, len(demo.Shots), tripodCount, fixedRatio, fixedTimeRatio, holdCount, flybyCount, verifiedReveal)
+	frontCnt := counts["正面候车"]
+	sideCnt := counts["侧面横掠"]
+	diagCnt := counts["斜前候车"]
+	rearCnt := counts["顺向空镜"]
+	if frontCnt < 12 || sideCnt < 12 || diagCnt < 12 {
+		t.Fatalf("expected rich mix of front/side/3-4 front fixed cameras (>=12 each), got front=%d side=%d diag=%d rear=%d",
+			frontCnt, sideCnt, diagCnt, rearCnt)
+	}
+	if float64(rearCnt)/float64(tripodCount) > 0.25 {
+		t.Fatalf("too many rear fixed shots (%d / %d) — must stay <=25%% to avoid rear-view fatigue!", rearCnt, tripodCount)
+	}
+	t.Logf("Full B-demo cinema tape: %.1fs, %d shots -> %d pre-staged fixed (%.1f%% count, %.1f%% screen time): 正面候车=%d, 侧面横掠=%d, 斜前候车=%d, 顺向空镜=%d | verified ~2s off-screen->reveal=%d/%d",
+		demo.Duration, len(demo.Shots), tripodCount, fixedRatio, fixedTimeRatio,
+		frontCnt, sideCnt, diagCnt, rearCnt, verifiedReveal, tripodCount)
 }

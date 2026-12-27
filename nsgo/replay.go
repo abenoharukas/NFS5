@@ -32,27 +32,24 @@ type replayFrame struct {
 	Rot        math3d.Quat
 }
 
-// replayShot defines one editorial camera cut in the auto-director timeline.
+// replayShot defines one pre-staged camera cut in the auto-director timeline.
 //
-// Two dominant pre-staged fixed-tripod styles make up >80% of the director cut:
-//  1. "远弯预置" (HasTrip && HasHold): Camera is locked still on an empty bend with a telephoto lens
-//     while the unseen car's engine roars closer for ~2s; ~2s in, the car sweeps around the curve into
-//     frame, and the tripod then smoothly pans through the pass-by.
-//  2. "定点空镜" (HasTrip && FixedFlyby): Camera is 100% locked still aiming forward down the scenic
-//     road. For the first ~2.05s the car approaches unseen from behind the camera (engine swelling with
-//     Doppler shift), then blasts past the lens into the frame and rockets down the road ahead.
+// Four distinct 100%-locked fixed-tripod angles rotate without back-to-back repetition:
+//  1. "正面候车" (Front oncoming): Locked upstream telephoto/medium lens; ~1.9s empty road + approaching
+//     engine whine -> R32 nose & 4 round headlights charge head-on into frame and blast past the lens!
+//  2. "斜前候车" (3/4 front-side apex): Locked 45° across an approaching corner; ~1.9s empty corner ->
+//     R32 enters showing 3/4 front + side silhouette, carves across the apex, and exits frame!
+//  3. "侧面横掠" (Pure side profile): Set 8.5-11m off the road looking 80-90° across; ~1.9s empty
+//     scenic backdrop (pines/village/sea) -> R32 streaks horizontally across the screen in side profile!
+//  4. "顺向空镜" (Rear vista fly-by, capped at ~22%): Locked downstream vista; ~2.0s empty road ahead
+//     with engine roaring from behind -> R32 blasts in from behind and rockets into the distance.
 type replayShot struct {
-	Start      float64
-	Name       string
-	HasTrip    bool
-	Tripod     [3]float64 // station, lateral offset, height
-	HasHold    bool
-	HoldAim    math3d.Vec3
-	HoldTime   float64
-	HoldFOV    float64
-	FixedFlyby bool
-	FixedLook  math3d.Vec3
-	FixedFOV   float64
+	Start     float64
+	Name      string
+	HasTrip   bool
+	CamPos    math3d.Vec3
+	FixedLook math3d.Vec3
+	FixedFOV  float64
 }
 
 // replayTape holds a recorded run and its precomputed director cut list.
@@ -62,27 +59,7 @@ type replayTape struct {
 	Shots    []replayShot
 }
 
-// 54 curated roadside tripod placements along the 8.98 km Côte d’Azur route (~every 155 m)
-// so pre-staged fixed shots chain seamlessly back-to-back (~85%+ of the entire replay!).
-// Heights inside the mountain gallery (-2290..-2020) stay <= 2.4 m under its 7.5 m ceiling.
-var replayTripods = [][3]float64{
-	{-3930, -4.3, 1.15}, {-3775, 4.3, 2.5}, {-3620, -4.4, 1.7}, {-3465, 4.4, 3.0},
-	{-3310, -4.3, 2.1}, {-3155, 4.4, 3.3}, {-3000, -4.4, 1.8}, {-2845, 4.3, 2.8},
-	{-2690, -4.3, 3.4}, {-2535, 4.3, 2.3}, {-2385, -4.3, 1.9}, {-2235, -4.1, 1.35},
-	{-2085, 4.1, 1.55}, {-1930, -4.4, 2.6}, {-1775, 4.4, 3.0}, {-1620, -4.3, 1.6},
-	{-1465, 4.4, 2.7}, {-1310, -4.4, 1.8}, {-1155, 4.4, 2.5}, {-1000, -4.4, 1.7},
-	{-845, 4.4, 3.4}, {-690, -4.3, 2.2}, {-535, 4.3, 2.9}, {-380, -4.3, 2.0},
-	{-225, 4.3, 2.7}, {-75, -4.3, 2.3}, {75, -4.2, 1.4}, {225, 4.1, 1.9},
-	{375, 4.1, 1.5}, {525, -4.2, 2.0}, {680, 4.3, 2.3}, {835, -4.4, 1.25},
-	{990, 4.4, 2.8}, {1145, -4.3, 1.9}, {1300, 4.3, 2.4}, {1455, -4.3, 2.5},
-	{1610, 4.4, 2.1}, {1765, -4.4, 1.8}, {1920, 4.3, 2.7}, {2075, -4.3, 2.2},
-	{2230, 4.4, 3.0}, {2385, -4.4, 1.9}, {2540, 4.3, 2.8}, {2695, -4.3, 1.5},
-	{2850, 4.4, 2.6}, {3005, -4.4, 1.4}, {3160, 4.3, 2.9}, {3315, -4.3, 2.2},
-	{3470, 4.4, 3.1}, {3625, -4.3, 1.6}, {3780, 4.3, 2.4}, {3940, -4.3, 1.8},
-	{4110, 4.3, 2.3}, {4285, -4.3, 1.45},
-}
-
-var replayOnboardSequence = []string{"车内", "车头特写", "侧后特写", "追随", "领航", "俯拍"}
+var replayOnboardSequence = []string{"车内", "车头特写", "侧后特写"}
 
 var replayViewModes = []string{"自动", "追随", "领航", "车头特写", "侧后特写", "俯拍", "车内"}
 
@@ -182,14 +159,6 @@ func (rt *replayTape) shotAt(t float64) replayShot {
 	return cur
 }
 
-func tripodWorldPos(tr [3]float64) math3d.Vec3 {
-	return math3d.Vec3{
-		X: float32(routeX(tr[0]) + tr[1]),
-		Y: float32(routeY(tr[0]) + tr[2]),
-		Z: float32(-tr[0]),
-	}
-}
-
 func findSampleAtTime(samples []replayFrame, goal float64) int {
 	lo, hi := 0, len(samples)-1
 	for hi-lo > 1 {
@@ -203,194 +172,330 @@ func findSampleAtTime(samples []replayFrame, goal float64) int {
 	return hi
 }
 
+func pointInFixedFrustum(camPos, look math3d.Vec3, vfovDeg float64, aspect float32, pt math3d.Vec3) bool {
+	cam := scene3d.NewPerspectiveCamera(camPos, math3d.DegToRad(float32(vfovDeg)), aspect, 0.2, 3600)
+	cam.LookAt(look, math3d.Vec3Up())
+	vp := cam.ProjMatrix().Mul(cam.ViewMatrix())
+	c := vp.MulVec4(math3d.Vec4{X: pt.X, Y: pt.Y + 0.45, Z: pt.Z, W: 1})
+	if c.W <= 0.15 {
+		return false
+	}
+	return math.Abs(float64(c.X/c.W)) <= 1.0 && math.Abs(float64(c.Y/c.W)) <= 1.0
+}
+
+// buildFixedCandidate builds one of the 4 distinct locked-off fixed camera styles around passIdx,
+// guaranteeing ~1.8-2.1s of unseen approach (car outside frustum, engine roaring closer) before entry!
+//
+// kind: 0 = 正面候车 (front oncoming), 1 = 侧面横掠 (side profile), 2 = 斜前候车 (3/4 front-side), 3 = 顺向空镜 (rear fly-by)
+func buildFixedCandidate(samples []replayFrame, passIdx int, kind int, sideSign float64, minStart float64) (replayShot, float64, bool) {
+	pass := samples[passIdx]
+	s := pass.S
+	inGallery := s > -2315 && s < -2005
+	inVillage := s > 295 && s < 550
+
+	// Keep camera clear of village west walls (-X) and gallery outer pillars.
+	if inVillage && sideSign < 0 {
+		sideSign = 1.0
+	}
+
+	const aspect = float32(16.0 / 9.0)
+	endAll := samples[len(samples)-1].Time
+
+	switch kind {
+	case 0: // 正面候车: Locked upstream lens — R32 charges nose-first into frame at ~1.75s and blasts past!
+		startT := pass.Time - 2.15
+		if startT < minStart || pass.Time+0.35 > endAll {
+			return replayShot{}, 0, false
+		}
+		appearFr := samples[findSampleAtTime(samples, pass.Time-0.42)]
+		earlyFr := samples[findSampleAtTime(samples, startT+1.10)]
+
+		lat := sideSign * 4.50
+		if inGallery {
+			lat = sideSign * 4.05
+		}
+		h := 1.12
+		if sideSign < 0 && !inGallery {
+			h = 1.65
+		}
+		camPos := math3d.Vec3{
+			X: float32(routeX(s) + lat),
+			Y: float32(routeY(s) + h),
+			Z: float32(-s),
+		}
+		// Aim ~13-16m upstream with a subtle cross-lane angle so far-upstream (>30m, first ~1.5-1.7s)
+		// stays outside the frame edge even on straights, then the R32 charges head-on into the lens!
+		fov := 23.0
+		lookS := s - 14.0
+		candidates := []math3d.Vec3{
+			{X: float32(routeX(lookS) - sideSign*2.8), Y: float32(routeY(lookS) + 0.52), Z: float32(-lookS)},
+			{X: float32(routeX(lookS) - sideSign*4.2), Y: float32(routeY(lookS) + 0.52), Z: float32(-lookS)},
+			{X: appearFr.Pos.X - float32(sideSign*3.4), Y: appearFr.Pos.Y + 0.52, Z: appearFr.Pos.Z},
+			{X: appearFr.Pos.X + float32(sideSign*3.4), Y: appearFr.Pos.Y + 0.52, Z: appearFr.Pos.Z},
+			{X: appearFr.Pos.X - float32(sideSign*6.0), Y: appearFr.Pos.Y + 0.52, Z: appearFr.Pos.Z},
+			{X: appearFr.Pos.X + float32(sideSign*6.0), Y: appearFr.Pos.Y + 0.52, Z: appearFr.Pos.Z},
+		}
+		for _, look := range candidates {
+			if !pointInFixedFrustum(camPos, look, fov, aspect, earlyFr.Pos) &&
+				pointInFixedFrustum(camPos, look, fov, aspect, appearFr.Pos) {
+				endT := math.Min(endAll, pass.Time+0.38)
+				return replayShot{
+					Start:     startT,
+					Name:      "正面候车",
+					HasTrip:   true,
+					CamPos:    camPos,
+					FixedLook: look,
+					FixedFOV:  fov,
+				}, endT, true
+			}
+		}
+
+	case 1: // 侧面横掠: Pure side-profile camera set 6-11m off the road looking ~75-85° across!
+		if inGallery {
+			return replayShot{}, 0, false // Gallery pillars block wide lateral placement.
+		}
+		startT := pass.Time - 2.05
+		if startT < minStart || pass.Time+0.95 > endAll {
+			return replayShot{}, 0, false
+		}
+		inMeadow := s > 1180 && s < 1920
+		inAlpine := s <= -2450
+		useSide := sideSign
+		lat := 11.0
+		h := 2.35
+		fov := 33.0
+		if inAlpine {
+			// Inside the alpine tree line (±7.5m) and cleanly above roadside shrubs/verge.
+			lat = useSide * 6.0
+			h = 1.90
+			fov = 38.0
+		} else if !inMeadow {
+			// On coastal cliffs, village, and inland hills, seaward (+X) at +11m sits cleanly above
+			// the 0.72m parapet looking inland across the road with cliffs/village/bell-tower behind!
+			useSide = 1.0
+			lat = 11.0
+			h = 2.45
+		} else {
+			lat = useSide * 10.4
+			h = 2.25
+		}
+		camPos := math3d.Vec3{
+			X: float32(routeX(s) + lat),
+			Y: float32(routeY(s) + h),
+			Z: float32(-s),
+		}
+		// Aim ~76° across the road so the car stays unseen for ~1.75s, then streaks horizontally
+		// across the entire frame in crisp full side profile!
+		lookS := s - 2.5
+		look := math3d.Vec3{
+			X: float32(routeX(lookS) - useSide*2.5),
+			Y: float32(routeY(lookS) + 0.82),
+			Z: float32(-lookS),
+		}
+		earlyFr := samples[findSampleAtTime(samples, startT+1.15)]
+		passFr := samples[findSampleAtTime(samples, pass.Time)]
+		if !pointInFixedFrustum(camPos, look, fov, aspect, earlyFr.Pos) &&
+			pointInFixedFrustum(camPos, look, fov, aspect, passFr.Pos) {
+			endT := math.Min(endAll, pass.Time+0.95)
+			return replayShot{
+				Start:     startT,
+				Name:      "侧面横掠",
+				HasTrip:   true,
+				CamPos:    camPos,
+				FixedLook: look,
+				FixedFOV:  fov,
+			}, endT, true
+		}
+
+	case 2: // 斜前候车: 45° front-side corner apex fixed camera — shows 3/4 front nose + side sweeping past!
+		startT := pass.Time - 2.15
+		if startT < minStart || pass.Time+0.75 > endAll {
+			return replayShot{}, 0, false
+		}
+		lat := sideSign * 5.85
+		if sideSign < 0 {
+			lat = -5.15 // Inside -5.4m shrubs and -7.2m rock blobs.
+		}
+		if inGallery {
+			lat = sideSign * 4.15
+		}
+		h := 1.65
+		if inGallery {
+			h = 1.35
+		}
+		camPos := math3d.Vec3{
+			X: float32(routeX(s) + lat),
+			Y: float32(routeY(s) + h),
+			Z: float32(-s),
+		}
+		// Aim ~11m upstream and across to the opposite verge: 45° 3/4 front-profile view!
+		lookS := s - 11.0
+		fov := 30.0
+		for _, crossBias := range []float64{-sideSign * 4.5, -sideSign * 7.5, sideSign * 3.5, -sideSign * 10.5} {
+			look := math3d.Vec3{
+				X: float32(routeX(lookS) + crossBias),
+				Y: float32(routeY(lookS) + 0.78),
+				Z: float32(-lookS),
+			}
+			earlyFr := samples[findSampleAtTime(samples, startT+1.10)]
+			appearFr := samples[findSampleAtTime(samples, pass.Time-0.28)]
+			if !pointInFixedFrustum(camPos, look, fov, aspect, earlyFr.Pos) &&
+				pointInFixedFrustum(camPos, look, fov, aspect, appearFr.Pos) {
+				endT := math.Min(endAll, pass.Time+0.75)
+				return replayShot{
+					Start:     startT,
+					Name:      "斜前候车",
+					HasTrip:   true,
+					CamPos:    camPos,
+					FixedLook: look,
+					FixedFOV:  fov,
+				}, endT, true
+			}
+		}
+
+	case 3: // 顺向空镜: Locked downstream vista — car unseen behind lens for 2.0s, then blasts away ahead!
+		startT := pass.Time - 2.05
+		if startT < minStart || pass.Time+1.85 > endAll {
+			return replayShot{}, 0, false
+		}
+		lat := sideSign * 4.35
+		h := 1.55
+		if !inGallery && sideSign > 0 {
+			h = 2.15
+		}
+		camPos := math3d.Vec3{
+			X: float32(routeX(s) + lat),
+			Y: float32(routeY(s) + h),
+			Z: float32(-s),
+		}
+		lookAhead := 36.0
+		if inGallery {
+			lookAhead = 25.0
+		}
+		lookS := math.Min(routeEnd+40, s+lookAhead)
+		biasX := -lat * 0.25
+		if s > -220 && s < 90 {
+			biasX += 5.5 // frame the freighter!
+		} else if s > 3180 && s < 3300 {
+			biasX += 4.5 // frame the lighthouse!
+		}
+		look := math3d.Vec3{
+			X: float32(routeX(lookS) + biasX),
+			Y: float32(routeY(lookS) + 1.0),
+			Z: float32(-lookS),
+		}
+		fov := 38.0
+		earlyFr := samples[findSampleAtTime(samples, startT+1.15)]
+		afterFr := samples[findSampleAtTime(samples, pass.Time+0.45)]
+		if !pointInFixedFrustum(camPos, look, fov, aspect, earlyFr.Pos) &&
+			pointInFixedFrustum(camPos, look, fov, aspect, afterFr.Pos) {
+			endT := math.Min(endAll, pass.Time+1.85)
+			return replayShot{
+				Start:     startT,
+				Name:      "顺向空镜",
+				HasTrip:   true,
+				CamPos:    camPos,
+				FixedLook: look,
+				FixedFOV:  fov,
+			}, endT, true
+		}
+	}
+	return replayShot{}, 0, false
+}
+
 func buildDirectorCut(samples []replayFrame) []replayShot {
 	if len(samples) == 0 {
 		return []replayShot{{Start: 0, Name: "追随"}}
 	}
 	var shots []replayShot
 	cursor := 0.0
-	seqIdx := 0
+	onboardIdx := 0
 	fixedRun := 0
+	lastKind := -1
+	sideToggle := -1.0
+
+	// Preferred rotation strongly prioritizes FRONT (0), SIDE PROFILE (1), and 3/4 FRONT-SIDE (2),
+	// using REAR VISTA (3) only once every 5th cycle (~20%) so you never get rear-view fatigue!
+	cycle := []int{0, 1, 2, 0, 3, 1, 2}
+	cyclePos := 0
 
 	fillOnboard := func(until float64) {
-		if until-cursor < 0.4 {
+		if until-cursor < 0.45 {
 			return
 		}
-		count := int(math.Round((until - cursor) / 3.4))
-		if count < 1 {
-			count = 1
-		}
-		for i := 0; i < count; i++ {
-			shots = append(shots, replayShot{
-				Start: cursor + (until-cursor)*float64(i)/float64(count),
-				Name:  replayOnboardSequence[seqIdx%len(replayOnboardSequence)],
-			})
-			seqIdx++
-		}
+		shots = append(shots, replayShot{
+			Start: cursor,
+			Name:  replayOnboardSequence[onboardIdx%len(replayOnboardSequence)],
+		})
+		onboardIdx++
 		cursor = until
 		fixedRun = 0
+		lastKind = -1
 	}
 
-	for _, tripod := range replayTripods {
-		at := -1
-		for i, fr := range samples {
-			if fr.S >= tripod[0] {
-				at = i
+	// Walk along the recorded timeline placing pre-staged fixed cameras back-to-back!
+	endAll := samples[len(samples)-1].Time
+	for cursor < endAll-3.2 {
+		// Every 8 consecutive fixed shots, insert one crisp 2.3s cockpit/hood accent for pacing variety.
+		if fixedRun >= 8 && cursor+5.5 < endAll {
+			fillOnboard(cursor + 2.3)
+			continue
+		}
+
+		// Target pass-by time ~2.18s after cursor so all 4 fixed shot types open cleanly at cursor!
+		targetPassT := cursor + 2.18
+		if len(shots) == 0 {
+			targetPassT = math.Min(endAll*0.5, 2.4)
+		}
+		passIdx := findSampleAtTime(samples, targetPassT)
+		// Advance slightly if car is still accelerating from standstill at the start line.
+		for passIdx < len(samples)-1 && samples[passIdx].Speed < 6.0 && samples[passIdx].Time < 3.5 {
+			passIdx++
+		}
+		if passIdx >= len(samples)-2 || samples[passIdx].S >= routeEnd-5 {
+			break
+		}
+
+		placed := false
+		for attempt := 0; attempt < len(cycle); attempt++ {
+			kind := cycle[(cyclePos+attempt)%len(cycle)]
+			if kind == lastKind {
+				continue // NEVER repeat the same camera orientation twice in a row!
+			}
+			for _, side := range []float64{sideToggle, -sideToggle} {
+				sh, endT, ok := buildFixedCandidate(samples, passIdx, kind, side, cursor-0.05)
+				if ok {
+					if len(shots) == 0 {
+						sh.Start = 0
+					} else {
+						sh.Start = cursor
+					}
+					shots = append(shots, sh)
+					cursor = endT
+					lastKind = kind
+					sideToggle = -side
+					cyclePos = (cyclePos + attempt + 1) % len(cycle)
+					fixedRun++
+					placed = true
+					break
+				}
+			}
+			if placed {
 				break
 			}
 		}
-		if at <= 2 {
-			continue
-		}
-		pass := samples[at]
-		if pass.Speed < 5.5 {
-			continue
-		}
 
-		// After 7 consecutive pre-staged fixed shots, allow one short ~2.5s onboard accent if room permits.
-		if fixedRun >= 7 && pass.Time-cursor > 6.5 {
-			fillOnboard(cursor + 2.5)
+		if !placed {
+			// Fallback: step forward 2.0s with a brief onboard cut.
+			nextT := math.Min(endAll, cursor+2.0)
+			fillOnboard(nextT)
 		}
-
-		camPos := tripodWorldPos(tripod)
-		station := tripod[0]
-
-		// Try Style 1 ("远弯预置"): pre-stage ~2.85s before pass looking upstream at an oncoming curve!
-		// Allow trimming the previous shot's exit tail slightly (as long as the previous shot played >= 3.3s)
-		// so oncoming bend reveals and downstream locked fly-bys alternate richly across the whole course!
-		earlyT := pass.Time - 2.85
-		appearT := pass.Time - 0.90
-		endBendT := math.Min(samples[len(samples)-1].Time, pass.Time+1.45)
-		minPrevEnd := cursor
-		if len(shots) > 0 {
-			minPrevEnd = math.Max(shots[len(shots)-1].Start+3.3, cursor-1.15)
-		}
-
-		usedBend := false
-		if earlyT >= minPrevEnd && earlyT >= samples[0].Time+0.2 {
-			earlyFr := samples[findSampleAtTime(samples, earlyT)]
-			appearFr := samples[findSampleAtTime(samples, appearT)]
-
-			toEarly := earlyFr.Pos.Sub(camPos)
-			toAppear := appearFr.Pos.Sub(camPos)
-			bEarly := math.Atan2(float64(toEarly.X), float64(-toEarly.Z))
-			bAppear := math.Atan2(float64(toAppear.X), float64(-toAppear.Z))
-			diff := bEarly - bAppear
-			for diff > math.Pi {
-				diff -= 2 * math.Pi
-			}
-			for diff < -math.Pi {
-				diff += 2 * math.Pi
-			}
-
-			// Upstream bend turns across the frame by at least ~7.5 degrees.
-			if math.Abs(diff) >= 0.13 && station-appearFr.S > 12 {
-				const holdVFOV = 18.0 // tight telephoto: half-hFOV at 16:9 is ~0.275 rad (~15.7 deg)
-				const halfHFOV = 0.275
-				sign := 1.0
-				if diff > 0 {
-					sign = -1.0
-				}
-				// Ensure aimBearing pushes earlyFr outside the telephoto frustum for the first ~1.8-2.0s!
-				bias := math.Max(0.15, halfHFOV*1.12-math.Abs(diff)*0.55)
-				aimBearing := bAppear + sign*bias
-				distXZ := math.Hypot(float64(toAppear.X), float64(toAppear.Z))
-				holdAim := math3d.Vec3{
-					X: camPos.X + float32(math.Sin(aimBearing)*distXZ),
-					Y: appearFr.Pos.Y + 0.38,
-					Z: camPos.Z - float32(math.Cos(aimBearing)*distXZ),
-				}
-
-				checkFr := samples[findSampleAtTime(samples, earlyT+1.05)]
-				toCheck := checkFr.Pos.Sub(camPos)
-				bCheck := math.Atan2(float64(toCheck.X), float64(-toCheck.Z))
-				dCheck := math.Abs(bCheck - aimBearing)
-				if dCheck > math.Pi {
-					dCheck = 2*math.Pi - dCheck
-				}
-				if dCheck > halfHFOV*0.95 {
-					startT := earlyT
-					if startT-cursor > 3.8 {
-						fillOnboard(startT)
-					} else if len(shots) == 0 {
-						startT = 0
-					}
-					shots = append(shots, replayShot{
-						Start:    startT,
-						Name:     "远弯预置",
-						HasTrip:  true,
-						Tripod:   tripod,
-						HasHold:  true,
-						HoldAim:  holdAim,
-						HoldTime: appearT,
-						HoldFOV:  holdVFOV,
-					})
-					cursor = endBendT
-					fixedRun++
-					usedBend = true
-				}
-			}
-		}
-		if usedBend {
-			continue
-		}
-
-		// Style 2 ("定点空镜"): 100% locked-off fixed camera aiming forward down the scenic road!
-		// Cut in 2.05s BEFORE the car reaches the tripod: for the first 2.0s the car is behind the camera
-		// (unseen, pure approaching 6-cylinder engine roar), then blasts into frame at ~2.05s!
-		flyStartT := pass.Time - 2.05
-		flyEndT := math.Min(samples[len(samples)-1].Time, pass.Time+2.35)
-		if flyStartT < cursor-0.25 || flyEndT-math.Max(cursor, flyStartT) < 2.8 {
-			continue
-		}
-		startT := math.Max(cursor, flyStartT)
-		// Chain directly from the previous fixed shot unless the gap is > 3.8s!
-		if startT-cursor > 3.8 {
-			fillOnboard(startT)
-		} else if len(shots) == 0 && pass.Time <= 4.5 {
-			startT = 0
-		}
-
-		lookAhead := 36.0
-		if station > -2300 && station < -2020 {
-			lookAhead = 26.0 // keep sightline inside mountain gallery curve
-		}
-		lookS := math.Min(routeEnd+40, station+lookAhead)
-		// Subtle scenic framing bias (e.g. glance slightly toward the freighter in the bay or lighthouse).
-		biasX := -tripod[1] * 0.25
-		if station > -220 && station < 90 {
-			biasX += 5.5 // frame the coastal freighter alongside the road!
-		} else if station > 3180 && station < 3300 {
-			biasX += 4.5 // frame the cape lighthouse!
-		}
-		fixedLook := math3d.Vec3{
-			X: float32(routeX(lookS) + biasX),
-			Y: float32(routeY(lookS) + 1.05),
-			Z: float32(-lookS),
-		}
-		shots = append(shots, replayShot{
-			Start:      startT,
-			Name:       "定点空镜",
-			HasTrip:    true,
-			Tripod:     tripod,
-			FixedFlyby: true,
-			FixedLook:  fixedLook,
-			FixedFOV:   38.0,
-		})
-		cursor = flyEndT
-		fixedRun++
 	}
 
-	end := samples[len(samples)-1].Time
-	if samples[len(samples)-1].HasFinish && end > cursor {
-		fin := samples[len(samples)-1].FinishTime
-		if fin-cursor > 1.2 {
-			fillOnboard(fin)
-		}
-		// Final finish-line locked roadside shot watching the R32 brake to a stop.
-		shots = append(shots, replayShot{Start: math.Max(cursor, fin), Name: "追随"})
-	} else if len(shots) == 0 || end-cursor > 1.0 {
-		fillOnboard(end)
+	if samples[len(samples)-1].HasFinish && endAll > cursor {
+		shots = append(shots, replayShot{Start: cursor, Name: "侧后特写"})
+	} else if len(shots) == 0 {
+		shots = append(shots, replayShot{Start: 0, Name: "追随"})
 	}
 	return shots
 }
@@ -426,37 +531,20 @@ func directReplayCamera(f replayFrame, shot replayShot, aspect float32) (scene3d
 	doppler := 1.0
 
 	if shot.HasTrip {
-		eye = tripodWorldPos(shot.Tripod)
+		eye = shot.CamPos
+		look = shot.FixedLook
+		fov = shot.FixedFOV
+
 		toCam := eye.Sub(f.Pos)
 		rng := float64(toCam.Len())
+		cutIn := smoothstep(shot.Start, shot.Start+0.20, f.Time)
+		gain = cutIn * math.Min(1.0, 0.18+22.0/(rng+14.0))
 
-		// Realistic trackside distance gain: clearly audible (~0.24..0.55) during the 2s unseen approach,
-		// swelling to 1.0 at pass-by, with a smooth 0.22s micro-fade at cut start to avoid audio clicks!
-		cutIn := smoothstep(shot.Start, shot.Start+0.22, f.Time)
-		gain = cutIn * math.Min(1.0, 0.16+22.0/(rng+14.0))
-
-		// Subtle acoustic Doppler pitch shift on fixed roadside cameras!
 		if rng > 0.5 && f.Speed > 1.0 {
 			vel := fwd.Scale(float32(f.Speed))
 			radial := float64(vel.Dot(toCam.Scale(1.0 / float32(rng))))
 			radial = clamp64(radial, -48, 48)
 			doppler = clamp64(343.0/(343.0-radial), 0.88, 1.13)
-		}
-
-		if shot.FixedFlyby {
-			// 100% locked-off fixed camera: zero panning! Car is unseen behind lens for ~2s, then blasts into frame!
-			look = shot.FixedLook
-			fov = shot.FixedFOV
-		} else if shot.HasHold {
-			// Locked still on the empty bend for ~2s, then smoothly unlocks & pans as the R32 enters and passes!
-			pan := float32(smoothstep(shot.HoldTime-0.10, shot.HoldTime+0.85, f.Time))
-			carAim := f.Pos.Add(math3d.Vec3{Y: 0.45})
-			look = shot.HoldAim.Lerp(carAim, pan)
-			passFOV := math.Min(68, 16+210/math.Max(rng, 2.5))
-			fov = shot.HoldFOV*(1-float64(pan)) + passFOV*float64(pan)
-		} else {
-			look = f.Pos.Add(math3d.Vec3{Y: 0.45})
-			fov = math.Min(72, 14+220/math.Max(rng, 2.0))
 		}
 	} else {
 		drift := float32(math.Sin(f.Time * 0.64))
