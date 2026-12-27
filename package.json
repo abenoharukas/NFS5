@@ -1,0 +1,18 @@
+{
+  "name": "cote-dazur",
+  "version": "1.0.0",
+  "description": "Procedural Three.js coastal driving time trial and tour featuring a Nissan Skyline R32 GT-R.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 8136",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 8136"
+  },
+  "dependencies": {
+    "three": "0.180.0"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}
