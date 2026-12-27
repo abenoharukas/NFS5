@@ -17,6 +17,7 @@ type replayFrame struct {
 	Steer      float64
 	Roll       float64
 	Pitch      float64
+	Lean       float64
 	RPM        float64
 	Load       float64
 	WheelRoll  float64
@@ -25,6 +26,8 @@ type replayFrame struct {
 	Contact    bool
 	FinishTime float64
 	HasFinish  bool
+	StoppedAt  float64
+	HasStopped bool
 	Pos        math3d.Vec3
 	Rot        math3d.Quat
 }
@@ -137,6 +140,7 @@ func (rt *replayTape) sample(t float64) replayFrame {
 	out.Steer = a.Steer + f*(b.Steer-a.Steer)
 	out.Roll = a.Roll + f*(b.Roll-a.Roll)
 	out.Pitch = a.Pitch + f*(b.Pitch-a.Pitch)
+	out.Lean = a.Lean + f*(b.Lean-a.Lean)
 	out.RPM = a.RPM + f*(b.RPM-a.RPM)
 	out.Load = a.Load + f*(b.Load-a.Load)
 	out.WheelRoll = a.WheelRoll + f*(b.WheelRoll-a.WheelRoll)

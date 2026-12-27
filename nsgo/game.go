@@ -19,7 +19,7 @@ type gameMode int
 
 const (
 	modeRace gameMode = iota
-	modeReplay
+	modeCinema
 	modeTour
 )
 
@@ -32,48 +32,62 @@ type nfs5Game struct {
 	controls vehicle3d.Controls
 	loop     *gameloop.Loop
 
-	mode    gameMode
-	cam     scene3d.Camera
-	prevCam scene3d.Camera
-	camMode int
-	alpha   float32
+	mode      gameMode
+	cam       scene3d.Camera
+	prevCam   scene3d.Camera
+	inside    bool
+	alpha     float32
+	clockTime float32
+	raceState string // "ready", "running", "paused", "finished"
 
-	// Replay playback state
-	tape         *replayTape
-	replayTime   float64
-	replayPaused bool
-	replayView   int
+	// Cinema mode state (used by BOTH B 自动观赛 and P 精彩回放 — exact race.js parity!)
+	film         *replayTape
+	filmTitle    string
+	filmTime     float64
+	filmPlaying  bool
+	filmView     int
+	demoCached   *replayTape
 
-	// Scenic 7:30 coastal tour state
-	tourTime     float64
-	tourPaused   bool
-	tourOverview bool
+	// Scenic 7:30 coastal tour state (exact main.js ?tour parity!)
+	tourTime    float64
+	tourPlaying bool
+	tourRoad    bool
 
 	// Reactive UI signals
 	modeSig      *core.Signal[gameMode]
-	paused       *core.Signal[bool]
+	hasReview    *core.Signal[bool]
 	muteLabel    *core.Signal[string]
 	camLabel     *core.Signal[string]
-	autoLabel    *core.Signal[string]
+	pauseBtnLbl  *core.Signal[string]
 	timerText    *core.Signal[string]
 	districtText *core.Signal[string]
 	distText     *core.Signal[string]
 	gearText     *core.Signal[string]
 	speedText    *core.Signal[string]
 	rpmPct       *core.Signal[float32]
+	rpmRed       *core.Signal[bool]
 	progressPct  *core.Signal[float32]
 	statusText   *core.Signal[string]
-	shotText     *core.Signal[string]
-	replayDirLbl *core.Signal[string]
-	replayTimeLb *core.Signal[string]
-	replayDurLb  *core.Signal[string]
-	replayPct    *core.Signal[float32]
-	playPauseLbl *core.Signal[string]
-	errText      *core.Signal[string]
-	frameTick    *core.Signal[uint64]
-}
 
-var raceCamNames = []string{"追尾", "广角全景", "车内"}
+	filmTitleSig *core.Signal[string]
+	shotText     *core.Signal[string]
+	filmLocText  *core.Signal[string]
+	filmDirLbl   *core.Signal[string]
+	filmTimeLb   *core.Signal[string]
+	filmDurLb    *core.Signal[string]
+	filmPct      *core.Signal[float32]
+	transportLbl *core.Signal[string]
+
+	tourPlaceLb  *core.Signal[string]
+	tourTimerLb  *core.Signal[string]
+	tourViewLbl  *core.Signal[string]
+	tourPlayLbl  *core.Signal[string]
+	tourMeterLb  *core.Signal[string]
+	tourPct      *core.Signal[float32]
+
+	errText   *core.Signal[string]
+	frameTick *core.Signal[uint64]
+}
 
 func Root(cx *core.Scope) core.Node {
 	coast := buildCoast()
@@ -83,25 +97,36 @@ func Root(cx *core.Scope) core.Node {
 		actions:      input.NewActions(),
 		controls:     vehicle3d.DefaultControls(),
 		audio:        newEngineAudio(cx),
+		raceState:    "ready",
+		tourRoad:     true,
 		modeSig:      core.NewSignal(cx, modeRace),
-		paused:       core.NewSignal(cx, false),
-		muteLabel:    core.NewSignal(cx, "M 静音"),
-		camLabel:     core.NewSignal(cx, "V "+raceCamNames[0]),
-		autoLabel:    core.NewSignal(cx, "B 自动观赛"),
+		hasReview:    core.NewSignal(cx, false),
+		muteLabel:    core.NewSignal(cx, "M　静音"),
+		camLabel:     core.NewSignal(cx, "V　车内"),
+		pauseBtnLbl:  core.NewSignal(cx, "开始"),
 		timerText:    core.NewSignal(cx, "0:00.00"),
 		districtText: core.NewSignal(cx, "松林小径"),
 		distText:     core.NewSignal(cx, "0.00 / 8.98 km"),
 		gearText:     core.NewSignal(cx, "D1"),
 		speedText:    core.NewSignal(cx, "0"),
-		rpmPct:       core.NewSignal(cx, float32(0.12)),
+		rpmPct:       core.NewSignal(cx, float32(0.11)),
+		rpmRed:       core.NewSignal(cx, false),
 		progressPct:  core.NewSignal(cx, float32(0)),
-		statusText:   core.NewSignal(cx, "按 W / ↑ 起步 · B 自动观赛 · P 精彩回放"),
+		statusText:   core.NewSignal(cx, "按 W 或 ↑ 起步"),
+		filmTitleSig: core.NewSignal(cx, "自动驾驶"),
 		shotText:     core.NewSignal(cx, "自动"),
-		replayDirLbl: core.NewSignal(cx, "V 自动"),
-		replayTimeLb: core.NewSignal(cx, "0:00"),
-		replayDurLb:  core.NewSignal(cx, "0:00"),
-		replayPct:    core.NewSignal(cx, float32(0)),
-		playPauseLbl: core.NewSignal(cx, "暂停"),
+		filmLocText:  core.NewSignal(cx, "松林小径　0 km/h"),
+		filmDirLbl:   core.NewSignal(cx, "V　自动"),
+		filmTimeLb:   core.NewSignal(cx, "0:00.00"),
+		filmDurLb:    core.NewSignal(cx, "0:00.00"),
+		filmPct:      core.NewSignal(cx, float32(0)),
+		transportLbl: core.NewSignal(cx, "暂停"),
+		tourPlaceLb:  core.NewSignal(cx, "01　/　松林小径"),
+		tourTimerLb:  core.NewSignal(cx, "0:00 / 7:30"),
+		tourViewLbl:  core.NewSignal(cx, "切换到全景"),
+		tourPlayLbl:  core.NewSignal(cx, "▶"),
+		tourMeterLb:  core.NewSignal(cx, "0.00 km"),
+		tourPct:      core.NewSignal(cx, float32(0)),
 		errText:      core.NewSignal(cx, ""),
 		frameTick:    core.NewSignal(cx, uint64(0)),
 	}
@@ -147,7 +172,7 @@ func Root(cx *core.Scope) core.Node {
 				OnFrame:          g.onFrame,
 				Children: []core.Node{
 					core.Show{When: func() bool { return g.modeSig.Get() == modeRace }, Then: func(*core.Scope) core.Node { return g.raceHUD() }},
-					core.Show{When: func() bool { return g.modeSig.Get() == modeReplay }, Then: func(*core.Scope) core.Node { return g.replayHUD() }},
+					core.Show{When: func() bool { return g.modeSig.Get() == modeCinema }, Then: func(*core.Scope) core.Node { return g.cinemaHUD() }},
 					core.Show{When: func() bool { return g.modeSig.Get() == modeTour }, Then: func(*core.Scope) core.Node { return g.tourHUD() }},
 				},
 			}),
@@ -157,65 +182,122 @@ func Root(cx *core.Scope) core.Node {
 
 func (g *nfs5Game) setupGPU(dev *gpu.Device) {
 	if err := g.renderer.setup(g.cx, dev); err != nil {
+		fmt.Printf("nfs5 GPU setup error: %v\n", err)
 		g.errText.Set(fmt.Sprintf("GPU init error: %v", err))
+		g.statusText.Set(fmt.Sprintf("GPU error: %v", err))
 	}
+}
+
+func (g *nfs5Game) setRaceState(next string) {
+	g.raceState = next
+	switch next {
+	case "ready":
+		g.statusText.Set("按 W 或 ↑ 起步")
+		g.pauseBtnLbl.Set("开始")
+	case "running":
+		g.statusText.Set("")
+		g.pauseBtnLbl.Set("暂停")
+	case "paused":
+		g.statusText.Set("已暂停 · 空格继续")
+		g.pauseBtnLbl.Set("开始")
+	case "finished":
+		t := g.session.finishT
+		if t == 0 {
+			t = float64(g.session.steps) / stepRate
+		}
+		g.statusText.Set("完赛　" + formatTimeMS(t) + " · P 精彩回放 · R 重来")
+		g.pauseBtnLbl.Set("开始")
+	}
+}
+
+func (g *nfs5Game) startDriving() {
+	if g.raceState == "finished" {
+		g.session.restart()
+		g.hasReview.Set(false)
+		g.snapCamera()
+	}
+	g.setRaceState("running")
 }
 
 func (g *nfs5Game) toggleMute() {
 	m := !g.audio.isMuted()
 	g.audio.setMuted(m)
 	if m {
-		g.muteLabel.Set("M 取消静音")
+		g.muteLabel.Set("M　开声音")
 	} else {
-		g.muteLabel.Set("M 静音")
+		g.muteLabel.Set("M　静音")
 	}
 }
 
-func (g *nfs5Game) enterReplay() {
-	tape := g.session.reviewReplay()
-	if tape == nil || tape.Duration < 0.1 {
-		g.statusText.Set("先开几秒再看精彩回放，或按 B 自动观赛")
+// screenFilm mirrors race.js screenFilm(run, title): used for BOTH B 自动观赛 and P 精彩回放!
+func (g *nfs5Game) screenFilm(run *replayTape, title string) {
+	if run == nil || run.Duration < 0.05 {
 		return
 	}
-	g.tape = tape
-	g.replayTime = 0
-	g.replayPaused = false
-	g.replayView = 0
-	g.mode = modeReplay
-	g.modeSig.Set(modeReplay)
-	g.playPauseLbl.Set("暂停")
-	g.replayDirLbl.Set("V " + replayViewModes[0])
+	if g.raceState == "running" {
+		g.setRaceState("paused")
+	}
+	g.film = run
+	g.filmTitle = title
+	g.filmTime = 0
+	g.filmView = 0
+	g.filmPlaying = true
+	g.filmTitleSig.Set(title)
+	g.filmDurLb.Set(formatTimeMS(run.Duration))
+	g.filmDirLbl.Set("V　" + replayViewModes[0])
+	g.transportLbl.Set("暂停")
+	g.mode = modeCinema
+	g.modeSig.Set(modeCinema)
 }
 
-func (g *nfs5Game) exitReplay() {
+func (g *nfs5Game) openAutoDemo() {
+	if g.demoCached == nil {
+		g.demoCached = runDemonstration()
+	}
+	g.screenFilm(g.demoCached, "自动驾驶")
+}
+
+func (g *nfs5Game) openReplay() {
+	if g.session.steps == 0 {
+		return
+	}
+	g.screenFilm(g.session.reviewReplay(), "精彩回放")
+}
+
+func (g *nfs5Game) leaveCinema() {
+	g.film = nil
 	g.mode = modeRace
 	g.modeSig.Set(modeRace)
 	g.snapCamera()
 }
 
-func (g *nfs5Game) enterTour() {
+func (g *nfs5Game) openTour() {
+	if g.raceState == "running" {
+		g.setRaceState("paused")
+	}
 	g.mode = modeTour
 	g.modeSig.Set(modeTour)
-	g.tourPaused = false
-	g.playPauseLbl.Set("暂停")
-	g.audio.update(950, 0, 0, false, false, false, 0)
+	g.tourPlaying = true
+	g.tourPlayLbl.Set("Ⅱ")
+	g.audio.update(900, 0, 0, false, false, false, 0)
 }
 
-func (g *nfs5Game) exitTour() {
+func (g *nfs5Game) leaveTour() {
+	g.tourPlaying = false
 	g.mode = modeRace
 	g.modeSig.Set(modeRace)
 	g.snapCamera()
 }
 
 func (g *nfs5Game) tick() {
+	g.clockTime += float32(stepDur.Seconds())
 	g.actions.Step()
 	if g.actions.JustPressed("mute") {
 		g.toggleMute()
 	}
-
 	switch g.mode {
-	case modeReplay:
-		g.tickReplay()
+	case modeCinema:
+		g.tickCinema()
 	case modeTour:
 		g.tickTour()
 	default:
@@ -224,107 +306,125 @@ func (g *nfs5Game) tick() {
 }
 
 func (g *nfs5Game) tickRace() {
-	if g.actions.JustPressed("pause") {
-		g.paused.Set(!g.paused.GetUntracked())
-	}
-	if g.actions.JustPressed("camera") {
-		g.cycleCamera()
-	}
 	if g.actions.JustPressed("autopilot") {
-		g.toggleAutopilot()
+		g.openAutoDemo()
+		return
 	}
 	if g.actions.JustPressed("replay") {
-		g.enterReplay()
+		g.openReplay()
 		return
 	}
 	if g.actions.JustPressed("tour") {
-		g.enterTour()
+		g.openTour()
 		return
+	}
+	if g.actions.JustPressed("camera") {
+		g.toggleInside()
 	}
 	if g.actions.JustPressed("respawn") {
 		g.session.restart()
-		g.setAutopilot(false)
+		g.hasReview.Set(false)
+		g.setRaceState("ready")
 		g.snapCamera()
+	}
+	if g.actions.JustPressed("handbrake") || g.actions.JustPressed("pause") {
+		if g.raceState == "running" {
+			g.setRaceState("paused")
+		} else {
+			g.startDriving()
+		}
+	}
+
+	in := g.controls.Read(g.actions)
+	if g.raceState == "ready" && in.Throttle > 0.05 {
+		g.startDriving()
 	}
 
 	g.prevCam = g.cam
-	paused := g.paused.GetUntracked()
-	if !paused {
-		in := g.controls.Read(g.actions)
+	if g.raceState == "running" {
 		g.session.step(in)
+		if g.session.steps > 0 && !g.hasReview.GetUntracked() {
+			g.hasReview.Set(true)
+		}
+		if g.session.finished {
+			g.setRaceState("finished")
+		}
 	}
 	g.updateCamera()
 	g.syncRaceHUD()
-	g.audio.update(g.session.rpm, g.session.load, float64(g.session.speedMS()), g.session.contact, g.camMode == 2, !paused, 1.0)
+	g.audio.update(g.session.rpm, g.session.load, float64(g.session.speedMS()), g.session.contact, g.inside, g.raceState == "running", 1.0)
 }
 
-func (g *nfs5Game) tickReplay() {
-	if g.actions.JustPressed("pause") {
-		g.exitReplay()
+func (g *nfs5Game) tickCinema() {
+	if g.actions.JustPressed("pause") || g.actions.JustPressed("replay") {
+		g.leaveCinema()
 		return
 	}
 	if g.actions.JustPressed("handbrake") {
-		g.toggleReplayPause()
+		g.toggleFilmPlay()
 	}
 	if g.actions.JustPressed("camera") {
-		g.cycleReplayView()
+		g.cycleFilmView()
 	}
 	if g.actions.JustPressed("steerLeft") {
-		g.seekReplayDelta(-5)
+		g.seekFilm(g.filmTime - 5)
 	}
 	if g.actions.JustPressed("steerRight") {
-		g.seekReplayDelta(5)
+		g.seekFilm(g.filmTime + 5)
 	}
-	if !g.replayPaused && g.tape != nil {
-		g.replayTime += stepDur.Seconds()
-		if g.replayTime >= g.tape.Duration {
-			g.replayTime = 0
+	if g.film != nil && g.filmPlaying {
+		g.filmTime = math.Min(g.film.Duration, g.filmTime+stepDur.Seconds())
+		if g.filmTime >= g.film.Duration {
+			g.filmPlaying = false
+			g.transportLbl.Set("重播")
 		}
 	}
-	if g.tape != nil {
-		g.replayTimeLb.Set(formatClock(g.replayTime))
-		g.replayDurLb.Set(formatClock(g.tape.Duration))
-		if g.tape.Duration > 0 {
-			g.replayPct.Set(float32(g.replayTime / g.tape.Duration))
+	if g.film != nil {
+		fr := g.film.sample(g.filmTime)
+		g.filmTimeLb.Set(formatTimeMS(g.filmTime))
+		if g.film.Duration > 0 {
+			g.filmPct.Set(float32(g.filmTime / g.film.Duration))
 		}
-		fr := g.tape.sample(g.replayTime)
-		g.districtText.Set(routeDistrict(fr.S))
+		g.filmLocText.Set(fmt.Sprintf("%s　%d km/h", routeDistrict(fr.S), int(math.Round(fr.Speed*3.6))))
 	}
 }
 
 func (g *nfs5Game) tickTour() {
 	if g.actions.JustPressed("pause") {
-		g.exitTour()
+		g.leaveTour()
 		return
 	}
 	if g.actions.JustPressed("handbrake") {
-		g.tourPaused = !g.tourPaused
-		if g.tourPaused {
-			g.playPauseLbl.Set("播放")
-		} else {
-			g.playPauseLbl.Set("暂停")
-		}
+		g.toggleTourPlay()
 	}
 	if g.actions.JustPressed("camera") {
-		g.tourOverview = !g.tourOverview
+		g.toggleTourView()
 	}
 	if g.actions.JustPressed("steerLeft") {
-		g.tourTime = math.Max(0, g.tourTime-18)
+		g.tourStepStop(-1)
 	}
 	if g.actions.JustPressed("steerRight") {
-		g.tourTime = math.Min(routeDuration, g.tourTime+18)
+		g.tourStepStop(1)
 	}
-	if !g.tourPaused {
+	if g.tourPlaying {
 		g.tourTime += stepDur.Seconds()
 		if g.tourTime >= routeDuration {
-			g.tourTime = 0
+			g.tourTime = routeDuration
+			g.tourPlaying = false
+			g.tourPlayLbl.Set("▶")
 		}
 	}
 	s := routeStart + (g.tourTime/routeDuration)*(routeEnd-routeStart)
-	g.districtText.Set(routeDistrict(s))
-	g.replayTimeLb.Set(formatClock(g.tourTime))
-	g.replayDurLb.Set(formatClock(routeDuration))
-	g.replayPct.Set(float32(g.tourTime / routeDuration))
+	idx := 0
+	for i, st := range routeStops {
+		if s >= st.Station {
+			idx = i
+		}
+	}
+	g.tourPlaceLb.Set(fmt.Sprintf("%02d　/　%s", idx+1, routeStops[idx].Name))
+	g.tourTimerLb.Set(formatClock(g.tourTime) + " / " + formatClock(routeDuration))
+	g.tourMeterLb.Set(fmt.Sprintf("%.2f km", routeDistance(s)/1000.0))
+	g.tourPct.Set(float32(g.tourTime / routeDuration))
 }
 
 func (g *nfs5Game) onFrame(frame *gpu.Frame) {
@@ -335,46 +435,54 @@ func (g *nfs5Game) onFrame(frame *gpu.Frame) {
 	}
 
 	switch g.mode {
-	case modeReplay:
-		if g.tape == nil {
+	case modeCinema:
+		if g.film == nil {
 			return
 		}
-		fr := g.tape.sample(g.replayTime)
-		shot := g.tape.shotAt(g.replayTime)
-		if g.replayView > 0 {
-			shot = replayShot{Name: replayViewModes[g.replayView]}
+		fr := g.film.sample(g.filmTime)
+		shot := g.film.shotAt(g.filmTime)
+		if g.filmView > 0 {
+			shot = replayShot{Name: replayViewModes[g.filmView]}
 		}
 		g.shotText.Set(shot.Name)
 		cam, gain, inside := directReplayCamera(fr, shot, aspect)
-		g.audio.update(fr.RPM, fr.Load, fr.Speed, fr.Contact, inside, !g.replayPaused, gain)
+		fade := 1.0
+		if fr.HasStopped {
+			fade = math.Min(1.0, math.Max(0, (g.film.Duration-g.filmTime)/0.7))
+		}
+		g.audio.update(fr.RPM, fr.Load, fr.Speed, fr.Contact, inside, g.filmPlaying, gain*fade)
 		g.renderer.draw(frame, renderCarState{
 			pos:       fr.Pos,
 			rot:       fr.Rot,
+			station:   fr.S,
 			wheelRoll: float32(fr.WheelRoll),
 			steer:     float32(fr.Steer),
 			braking:   fr.Brake,
 			inside:    inside,
 			showCar:   true,
+			clockTime: g.clockTime,
 		}, cam)
 
 	case modeTour:
 		s := routeStart + (g.tourTime/routeDuration)*(routeEnd-routeStart)
-		p := routePos(s)
-		t := routeTangent(s)
 		var eye, look math3d.Vec3
-		fov := float32(48)
-		if g.tourOverview {
-			right := t.Cross(math3d.Vec3Up()).Norm()
-			eye = p.Sub(t.Scale(26)).Add(right.Scale(14)).Add(math3d.Vec3{Y: 18})
-			look = p.Add(t.Scale(22)).Add(math3d.Vec3{Y: 2})
-			fov = 52
+		if g.tourRoad {
+			// Exact main.js:173-176 road camera with glance toward the freighter!
+			eye = math3d.Vec3{X: float32(routeX(s) + 1.8), Y: float32(routeY(s) + 1.65), Z: float32(-s)}
+			glance := smoothstep(-133, -54, s) - smoothstep(-10, 56, s)
+			look = math3d.Vec3{X: float32(routeX(s+15) + 1.8 + glance*4.8), Y: float32(routeY(s+15) + 1.8), Z: float32(-s - 15)}
 		} else {
-			eye = p.Sub(t.Scale(8)).Add(math3d.Vec3{Y: 2.6})
-			look = p.Add(t.Scale(26)).Add(math3d.Vec3{Y: 1.8})
+			lift := routeInland(s - 30)
+			eye = math3d.Vec3{X: float32(routeX(s-30) + 54), Y: float32(routeY(s-30) + 20 + lift*37), Z: float32(30 - s)}
+			look = math3d.Vec3{X: float32(routeX(s+55) + 5), Y: float32(routeY(s+55) + 3), Z: float32(-s - 60)}
 		}
-		cam := scene3d.NewPerspectiveCamera(eye, math3d.DegToRad(fov), aspect, 0.2, 1600)
+		cam := scene3d.NewPerspectiveCamera(eye, math3d.DegToRad(40), aspect, 0.2, 3600)
 		cam.LookAt(look, math3d.Vec3Up())
-		g.renderer.draw(frame, renderCarState{showCar: false}, *cam)
+		g.renderer.draw(frame, renderCarState{
+			station:   s,
+			showCar:   false,
+			clockTime: g.clockTime,
+		}, *cam)
 
 	default:
 		pos, rot := g.session.pose(g.alpha)
@@ -382,57 +490,95 @@ func (g *nfs5Game) onFrame(frame *gpu.Frame) {
 		g.renderer.draw(frame, renderCarState{
 			pos:       pos,
 			rot:       rot,
+			station:   g.session.station,
 			wheelRoll: float32(g.session.wheelRoll),
 			steer:     float32(g.session.steerAngle),
 			braking:   g.session.braking,
-			inside:    g.camMode == 2,
+			inside:    g.inside,
 			showCar:   true,
+			clockTime: g.clockTime,
 		}, cam)
 	}
 }
 
-func (g *nfs5Game) toggleReplayPause() {
-	g.replayPaused = !g.replayPaused
-	if g.replayPaused {
-		g.playPauseLbl.Set("播放")
-	} else {
-		g.playPauseLbl.Set("暂停")
-	}
-}
-
-func (g *nfs5Game) seekReplayDelta(sec float64) {
-	if g.tape == nil {
+func (g *nfs5Game) toggleFilmPlay() {
+	if g.film == nil {
 		return
 	}
-	g.replayTime = math.Max(0, math.Min(g.tape.Duration, g.replayTime+sec))
-}
-
-func (g *nfs5Game) cycleReplayView() {
-	g.replayView = (g.replayView + 1) % len(replayViewModes)
-	g.replayDirLbl.Set("V " + replayViewModes[g.replayView])
-}
-
-func (g *nfs5Game) setAutopilot(on bool) {
-	g.session.autopilot = on
-	if on {
-		g.autoLabel.Set("B 停止观赛")
+	if !g.filmPlaying && g.filmTime >= g.film.Duration {
+		g.filmTime = 0
+	}
+	g.filmPlaying = !g.filmPlaying
+	if g.filmPlaying {
+		g.transportLbl.Set("暂停")
 	} else {
-		g.autoLabel.Set("B 自动观赛")
+		g.transportLbl.Set("播放")
 	}
 }
 
-func (g *nfs5Game) toggleAutopilot() {
-	g.setAutopilot(!g.session.autopilot)
+func (g *nfs5Game) seekFilm(sec float64) {
+	if g.film == nil {
+		return
+	}
+	g.filmTime = clamp64(sec, 0, g.film.Duration)
+	if g.filmTime >= g.film.Duration {
+		g.filmPlaying = false
+		g.transportLbl.Set("重播")
+	}
 }
 
-func (g *nfs5Game) cycleCamera() {
-	g.camMode = (g.camMode + 1) % len(raceCamNames)
-	g.camLabel.Set("V " + raceCamNames[g.camMode])
+func (g *nfs5Game) cycleFilmView() {
+	g.filmView = (g.filmView + 1) % len(replayViewModes)
+	g.filmDirLbl.Set("V　" + replayViewModes[g.filmView])
+}
+
+func (g *nfs5Game) toggleTourPlay() {
+	if !g.tourPlaying && g.tourTime >= routeDuration {
+		g.tourTime = 0
+	}
+	g.tourPlaying = !g.tourPlaying
+	if g.tourPlaying {
+		g.tourPlayLbl.Set("Ⅱ")
+	} else {
+		g.tourPlayLbl.Set("▶")
+	}
+}
+
+func (g *nfs5Game) toggleTourView() {
+	g.tourRoad = !g.tourRoad
+	if g.tourRoad {
+		g.tourViewLbl.Set("切换到全景")
+	} else {
+		g.tourViewLbl.Set("切换到公路")
+	}
+}
+
+func (g *nfs5Game) tourStepStop(delta int) {
+	s := routeStart + (g.tourTime/routeDuration)*(routeEnd-routeStart)
+	idx := 0
+	for i, st := range routeStops {
+		if s >= st.Station-1 {
+			idx = i
+		}
+	}
+	next := (idx + delta + len(routeStops)) % len(routeStops)
+	g.tourTime = ((routeStops[next].Station - routeStart) / (routeEnd - routeStart)) * routeDuration
+}
+
+func (g *nfs5Game) toggleInside() {
+	g.inside = !g.inside
+	if g.inside {
+		g.camLabel.Set("V　车尾")
+	} else {
+		g.camLabel.Set("V　车内")
+	}
 }
 
 func (g *nfs5Game) jumpStop(idx int) {
 	if idx >= 0 && idx < len(quickJumpStops) {
 		g.session.jumpTo(quickJumpStops[idx].Station)
+		g.hasReview.Set(false)
+		g.setRaceState("ready")
 		g.snapCamera()
 		g.syncRaceHUD()
 	}
@@ -450,21 +596,19 @@ func (g *nfs5Game) computeTargetCamera() scene3d.Camera {
 	right = right.Norm()
 
 	var eye, look math3d.Vec3
-	fov := float32(50)
-	switch g.camMode {
-	case 1: // Wide scenic chase
-		eye = pos.Sub(fwd.Scale(11.5)).Add(math3d.Vec3{Y: 5.2})
-		look = pos.Add(fwd.Scale(14.0)).Add(math3d.Vec3{Y: 1.5})
-		fov = 58
-	case 2: // Right-hand-drive cockpit view
-		eye = pos.Add(fwd.Scale(0.28)).Add(right.Scale(0.32)).Add(math3d.Vec3{Y: 0.72})
-		look = eye.Add(fwd.Scale(28.0)).Sub(math3d.Vec3{Y: 0.6})
-		fov = 62
-	default: // Standard chase
-		eye = pos.Sub(fwd.Scale(7.4)).Add(math3d.Vec3{Y: 2.85})
-		look = pos.Add(fwd.Scale(9.0)).Add(math3d.Vec3{Y: 1.1})
+	fov := float32(43 + float64(g.session.speedMS())*0.09)
+	if g.inside {
+		// Exact r32.js:167-168 RHD cockpit camera!
+		chassis := math3d.TRS(pos.Add(math3d.Vec3{Y: -0.44}), rot, math3d.Vec3One())
+		eye = chassis.TransformPoint(math3d.Vec3{X: 0.345, Y: 1.125, Z: 0.08})
+		look = chassis.TransformPoint(math3d.Vec3{X: 0.345, Y: 0.25, Z: -10})
+		fov = 64
+	} else {
+		back := float32(7.35 + float64(g.session.speedMS())*0.016)
+		eye = pos.Sub(fwd.Scale(back)).Add(math3d.Vec3{Y: 2.25})
+		look = pos.Add(fwd.Scale(5.0)).Add(math3d.Vec3{Y: 0.59})
 	}
-	cam := scene3d.NewPerspectiveCamera(eye, math3d.DegToRad(fov), 16.0/9.0, 0.2, 1600)
+	cam := scene3d.NewPerspectiveCamera(eye, math3d.DegToRad(fov), 16.0/9.0, 0.15, 3600)
 	cam.LookAt(look, math3d.Vec3Up())
 	return *cam
 }
@@ -476,7 +620,11 @@ func (g *nfs5Game) snapCamera() {
 
 func (g *nfs5Game) updateCamera() {
 	target := g.computeTargetCamera()
-	g.cam = g.cam.Lerp(&target, 0.14)
+	if g.inside {
+		g.cam = target
+	} else {
+		g.cam = g.cam.Lerp(&target, 0.22)
+	}
 }
 
 func (g *nfs5Game) syncRaceHUD() {
@@ -484,9 +632,7 @@ func (g *nfs5Game) syncRaceHUD() {
 	if g.session.finished {
 		secs = g.session.finishT
 	}
-	m := int(secs) / 60
-	s := secs - float64(m*60)
-	g.timerText.Set(fmt.Sprintf("%d:%05.2f", m, s))
+	g.timerText.Set(formatTimeMS(secs))
 	g.districtText.Set(routeDistrict(g.session.station))
 	km := routeDistance(g.session.station) / 1000.0
 	total := routeTotalDistance() / 1000.0
@@ -497,19 +643,13 @@ func (g *nfs5Game) syncRaceHUD() {
 	g.gearText.Set(g.session.gearLabel())
 	g.speedText.Set(fmt.Sprintf("%d", int(math.Round(float64(g.session.speedKMH())))))
 	g.rpmPct.Set(float32(math.Min(1, g.session.rpm/8000.0)))
+	g.rpmRed.Set(g.session.rpm > 6500)
+}
 
-	switch {
-	case g.paused.GetUntracked():
-		g.statusText.Set("已暂停 · 按 P / Esc 继续")
-	case g.session.finished:
-		g.statusText.Set(fmt.Sprintf("完赛！%d:%05.2f · 按 P 精彩回放 · 按 R 重来", m, s))
-	case g.session.autopilot:
-		g.statusText.Set("自动观赛中 · 按 P 精彩回放 · 按 B 接管")
-	case g.session.speedKMH() < 3 && g.session.steps < 240:
-		g.statusText.Set("按 W / ↑ 起步 · B 自动观赛 · P 精彩回放")
-	default:
-		g.statusText.Set("")
-	}
+func formatTimeMS(secs float64) string {
+	m := int(secs) / 60
+	s := secs - float64(m*60)
+	return fmt.Sprintf("%d:%05.2f", m, s)
 }
 
 func formatClock(secs float64) string {
@@ -518,6 +658,7 @@ func formatClock(secs float64) string {
 	return fmt.Sprintf("%d:%02d", m, s)
 }
 
+// raceHUD faithfully mirrors index.html #race!
 func (g *nfs5Game) raceHUD() core.Node {
 	return core.View{
 		PointerEvents: core.PointerEventsBoxNone,
@@ -529,7 +670,7 @@ func (g *nfs5Game) raceHUD() core.Node {
 			Bottom:         core.Pt(0),
 			Direction:      core.Column,
 			JustifyContent: core.JustifySpaceBetween,
-			Padding:        core.All(24),
+			Padding:        core.Symmetric(26, 36),
 		},
 		Children: []core.Node{
 			// Top bar
@@ -538,27 +679,35 @@ func (g *nfs5Game) raceHUD() core.Node {
 				Style:         core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter},
 				Children: []core.Node{
 					core.View{
-						PointerEvents: core.PointerEventsBoxNone,
+						PointerEvents: core.PointerEventsNone,
 						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14},
 						Children: []core.Node{
-							core.Text{Content: "NFS5 · Côte d’Azur", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 20, FontWeight: core.FontWeightBold}},
-							core.Text{ContentFunc: g.timerText.Get, Style: core.Style{Color: core.RGB(0xffcf85), FontSize: 18, FontWeight: core.FontWeightBold}},
+							tricoloreFlag(),
+							core.Text{Content: "Côte d’Azur", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 24, FontWeight: core.FontWeightBold}},
+							core.Text{ContentFunc: g.timerText.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 19, FontWeight: core.FontWeightBold}},
 						},
 					},
 					core.View{
 						PointerEvents: core.PointerEventsBoxNone,
-						Style:         core.Style{Direction: core.Row, Gap: 7},
+						Style:         core.Style{Direction: core.Row, Gap: 8},
 						Children: []core.Node{
-							hudSigButton(g.autoLabel, g.toggleAutopilot, 0xffe4ae, 0x182b3a),
-							hudButton("P 精彩回放", g.enterReplay),
-							hudButton("T 自动游览", g.enterTour),
-							hudSigButton(g.muteLabel, g.toggleMute, 0x132737, 0xfff9e9),
-							hudSigButton(g.camLabel, g.cycleCamera, 0x132737, 0xfff9e9),
-							hudButton("R 重来", func() {
-								g.session.restart()
-								g.setAutopilot(false)
-								g.snapCamera()
-							}),
+							hudPill("B　自动观赛", g.openAutoDemo, 0xffe4ae, 0x182b3a),
+							core.Show{
+								When: g.hasReview.Get,
+								Then: func(*core.Scope) core.Node {
+									return hudPill("P　精彩回放", g.openReplay, 0x132737, 0xfff9e9)
+								},
+							},
+							hudPill("自动游览", g.openTour, 0x132737, 0xfff9e9),
+							hudSigPill(g.muteLabel, g.toggleMute, 0x132737, 0xfff9e9),
+							hudSigPill(g.camLabel, g.toggleInside, 0x132737, 0xfff9e9),
+							hudSigPill(g.pauseBtnLbl, func() {
+								if g.raceState == "running" {
+									g.setRaceState("paused")
+								} else {
+									g.startDriving()
+								}
+							}, 0x132737, 0xfff9e9),
 						},
 					},
 				},
@@ -572,9 +721,9 @@ func (g *nfs5Game) raceHUD() core.Node {
 						Style:         core.Style{AlignItems: core.AlignCenter},
 						Children: []core.Node{
 							core.View{
-								Style: core.Style{Background: core.RGBA(0x0e1e2b, 0.78), Padding: core.Symmetric(10, 22), CornerRadius: 24},
+								Style: core.Style{Background: core.RGBA(0x0e1e2b, 0.80), Padding: core.Symmetric(11, 24), CornerRadius: 32},
 								Children: []core.Node{
-									core.Text{ContentFunc: g.statusText.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 15, FontWeight: core.FontWeightBold}},
+									core.Text{ContentFunc: g.statusText.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 17, FontWeight: core.FontWeightBold}},
 								},
 							},
 						},
@@ -592,38 +741,39 @@ func (g *nfs5Game) raceHUD() core.Node {
 						Children: []core.Node{
 							core.View{
 								PointerEvents: core.PointerEventsNone,
-								Style:         core.Style{Direction: core.Row, AlignItems: core.AlignEnd, Gap: 12},
+								Style:         core.Style{Direction: core.Row, AlignItems: core.AlignEnd, Gap: 14},
 								Children: []core.Node{
-									core.Text{ContentFunc: g.districtText.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 20, FontWeight: core.FontWeightBold}},
-									core.Text{ContentFunc: g.distText.Get, Style: core.Style{Color: core.RGB(0xffdfad), FontSize: 14}},
+									core.Text{ContentFunc: g.districtText.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 21, FontWeight: core.FontWeightBold}},
+									core.Text{ContentFunc: g.distText.Get, Style: core.Style{Color: core.RGB(0xfff0d4), FontSize: 14}},
 								},
 							},
-							progressBar(g.progressPct, 280),
+							progressBar(g.progressPct, 320, 0xffbd74),
+							core.Text{Content: "W 加速　S 刹车　A / D 转向　·　空格 暂停　R 重来", Style: core.Style{Color: core.RGB(0xfff0d4), FontSize: 12}},
 							core.View{
 								PointerEvents: core.PointerEventsBoxNone,
 								Style:         core.Style{Direction: core.Row, Gap: 6},
 								Children: []core.Node{
-									hudButton("松林", func() { g.jumpStop(0) }),
-									hudButton("拱廊", func() { g.jumpStop(1) }),
-									hudButton("货轮", func() { g.jumpStop(2) }),
-									hudButton("渔村", func() { g.jumpStop(3) }),
-									hudButton("红岩", func() { g.jumpStop(4) }),
+									hudPill("松林", func() { g.jumpStop(0) }, 0x132737, 0xffe1ac),
+									hudPill("拱廊", func() { g.jumpStop(1) }, 0x132737, 0xffe1ac),
+									hudPill("货轮", func() { g.jumpStop(2) }, 0x132737, 0xffe1ac),
+									hudPill("渔村", func() { g.jumpStop(3) }, 0x132737, 0xffe1ac),
+									hudPill("红岩", func() { g.jumpStop(4) }, 0x132737, 0xffe1ac),
 								},
 							},
 						},
 					},
 					core.View{
-						PointerEvents: core.PointerEventsBoxNone,
-						Style:         core.Style{Direction: core.Column, AlignItems: core.AlignEnd, Gap: 4},
+						PointerEvents: core.PointerEventsNone,
+						Style:         core.Style{Direction: core.Column, AlignItems: core.AlignEnd, Gap: 6},
 						Children: []core.Node{
-							core.Text{Content: "SKYLINE GT-R / R32", Style: core.Style{Color: core.RGB(0xfff0d4), FontSize: 11}},
-							progressBar(g.rpmPct, 190),
+							core.Text{Content: "SKYLINE　GT-R　/　R32", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 11, FontWeight: core.FontWeightBold}},
+							rpmBar(g.rpmPct, g.rpmRed, 196),
 							core.View{
 								Style: core.Style{Direction: core.Row, AlignItems: core.AlignEnd, Gap: 10},
 								Children: []core.Node{
-									core.Text{ContentFunc: g.gearText.Get, Style: core.Style{Color: core.RGB(0xffc179), FontSize: 22, FontWeight: core.FontWeightBold}},
-									core.Text{ContentFunc: g.speedText.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 54, FontWeight: core.FontWeightBold}},
-									core.Text{Content: "KM/H", Style: core.Style{Color: core.RGB(0xfff0d4), FontSize: 13}},
+									core.Text{ContentFunc: g.gearText.Get, Style: core.Style{Color: core.RGB(0xffc179), FontSize: 24, FontWeight: core.FontWeightBold}},
+									core.Text{ContentFunc: g.speedText.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 64, FontWeight: core.FontWeightBold}},
+									core.Text{Content: "KM/H", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 12, FontWeight: core.FontWeightBold}},
 								},
 							},
 						},
@@ -634,7 +784,8 @@ func (g *nfs5Game) raceHUD() core.Node {
 	}
 }
 
-func (g *nfs5Game) replayHUD() core.Node {
+// cinemaHUD faithfully mirrors index.html #cinema (for BOTH B 自动观赛 and P 精彩回放)!
+func (g *nfs5Game) cinemaHUD() core.Node {
 	return core.View{
 		PointerEvents: core.PointerEventsBoxNone,
 		Style: core.Style{
@@ -645,7 +796,7 @@ func (g *nfs5Game) replayHUD() core.Node {
 			Bottom:         core.Pt(0),
 			Direction:      core.Column,
 			JustifyContent: core.JustifySpaceBetween,
-			Padding:        core.All(24),
+			Padding:        core.Symmetric(26, 36),
 		},
 		Children: []core.Node{
 			core.View{
@@ -653,34 +804,34 @@ func (g *nfs5Game) replayHUD() core.Node {
 				Style:         core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter},
 				Children: []core.Node{
 					core.View{
-						PointerEvents: core.PointerEventsBoxNone,
-						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14},
+						PointerEvents: core.PointerEventsNone,
+						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 16},
 						Children: []core.Node{
-							core.Text{Content: "精彩回放", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 20, FontWeight: core.FontWeightBold}},
-							core.Text{ContentFunc: g.shotText.Get, Style: core.Style{Color: core.RGB(0xffcf85), FontSize: 16, FontWeight: core.FontWeightBold}},
+							core.Text{ContentFunc: g.filmTitleSig.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 16, FontWeight: core.FontWeightBold}},
+							core.Text{ContentFunc: g.shotText.Get, Style: core.Style{Color: core.RGB(0xffcf85), FontSize: 15, FontWeight: core.FontWeightBold}},
 						},
 					},
-					hudButton("退出回放 Esc", g.exitReplay),
+					hudPill("退出回放　Esc", g.leaveCinema, 0x0d2139, 0xfff9e9),
 				},
 			},
 			core.View{
 				PointerEvents: core.PointerEventsBoxNone,
-				Style:         core.Style{Direction: core.Column, Gap: 10},
+				Style:         core.Style{Direction: core.Column, Gap: 12},
 				Children: []core.Node{
 					core.View{
 						PointerEvents: core.PointerEventsBoxNone,
 						Style:         core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter},
 						Children: []core.Node{
-							core.Text{ContentFunc: g.districtText.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 18, FontWeight: core.FontWeightBold}},
+							core.Text{ContentFunc: g.filmLocText.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 22, FontWeight: core.FontWeightBold}},
 							core.View{
 								PointerEvents: core.PointerEventsBoxNone,
 								Style:         core.Style{Direction: core.Row, Gap: 8},
 								Children: []core.Node{
-									hudSigButton(g.muteLabel, g.toggleMute, 0x0d2139, 0xfff9e9),
-									hudSigButton(g.replayDirLbl, g.cycleReplayView, 0x0d2139, 0xfff9e9),
-									hudButton("↶ 5 秒", func() { g.seekReplayDelta(-5) }),
-									hudSigButton(g.playPauseLbl, g.toggleReplayPause, 0xffe4ae, 0x182b3a),
-									hudButton("5 秒 ↷", func() { g.seekReplayDelta(5) }),
+									hudSigPill(g.muteLabel, g.toggleMute, 0x0d2139, 0xfff9e9),
+									hudSigPill(g.filmDirLbl, g.cycleFilmView, 0x0d2139, 0xfff9e9),
+									hudPill("↶ 5 秒", func() { g.seekFilm(g.filmTime - 5) }, 0x0d2139, 0xfff9e9),
+									hudSigPill(g.transportLbl, g.toggleFilmPlay, 0xffe4ae, 0x182b3a),
+									hudPill("5 秒 ↷", func() { g.seekFilm(g.filmTime + 5) }, 0x0d2139, 0xfff9e9),
 								},
 							},
 						},
@@ -689,9 +840,13 @@ func (g *nfs5Game) replayHUD() core.Node {
 						PointerEvents: core.PointerEventsBoxNone,
 						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 12},
 						Children: []core.Node{
-							core.Text{ContentFunc: g.replayTimeLb.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 13}},
-							progressBar(g.replayPct, 420),
-							core.Text{ContentFunc: g.replayDurLb.Get, Style: core.Style{Color: core.RGB(0xfff0d4), FontSize: 13}},
+							core.Text{ContentFunc: g.filmTimeLb.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 13}},
+							seekableTimeline(g.filmPct, 520, func(frac float64) {
+								if g.film != nil {
+									g.seekFilm(frac * g.film.Duration)
+								}
+							}),
+							core.Text{ContentFunc: g.filmDurLb.Get, Style: core.Style{Color: core.RGB(0xfff0d4), FontSize: 13}},
 						},
 					},
 				},
@@ -700,6 +855,7 @@ func (g *nfs5Game) replayHUD() core.Node {
 	}
 }
 
+// tourHUD faithfully mirrors index.html #tour!
 func (g *nfs5Game) tourHUD() core.Node {
 	return core.View{
 		PointerEvents: core.PointerEventsBoxNone,
@@ -711,20 +867,34 @@ func (g *nfs5Game) tourHUD() core.Node {
 			Bottom:         core.Pt(0),
 			Direction:      core.Column,
 			JustifyContent: core.JustifySpaceBetween,
-			Padding:        core.All(24),
+			Padding:        core.Symmetric(30, 44),
 		},
 		Children: []core.Node{
 			core.View{
 				PointerEvents: core.PointerEventsBoxNone,
 				Style:         core.Style{Direction: core.Row, JustifyContent: core.JustifySpaceBetween, AlignItems: core.AlignCenter},
 				Children: []core.Node{
-					core.Text{Content: "FRANCE / 06 · 自动游览", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 16, FontWeight: core.FontWeightBold}},
-					hudButton("返回计时赛 Esc", g.exitTour),
+					core.View{
+						PointerEvents: core.PointerEventsNone,
+						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14},
+						Children: []core.Node{
+							tricoloreFlag(),
+							core.Text{Content: "FRANCE  /  06", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 13, FontWeight: core.FontWeightBold}},
+						},
+					},
+					core.View{
+						PointerEvents: core.PointerEventsBoxNone,
+						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14},
+						Children: []core.Node{
+							core.Text{ContentFunc: g.tourTimerLb.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 14}},
+							hudPill("返回计时赛", g.leaveTour, 0x132737, 0xfff9e9),
+						},
+					},
 				},
 			},
 			core.View{
 				PointerEvents: core.PointerEventsBoxNone,
-				Style:         core.Style{Direction: core.Column, Gap: 10},
+				Style:         core.Style{Direction: core.Column, Gap: 14},
 				Children: []core.Node{
 					core.View{
 						PointerEvents: core.PointerEventsBoxNone,
@@ -732,38 +902,34 @@ func (g *nfs5Game) tourHUD() core.Node {
 						Children: []core.Node{
 							core.View{
 								PointerEvents: core.PointerEventsNone,
-								Style:         core.Style{Direction: core.Column, Gap: 2},
+								Style:         core.Style{Direction: core.Column, Gap: 4},
 								Children: []core.Node{
-									core.Text{ContentFunc: g.districtText.Get, Style: core.Style{Color: core.RGB(0xffcf85), FontSize: 14, FontWeight: core.FontWeightBold}},
-									core.Text{Content: "Côte d’Azur", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 44, FontWeight: core.FontWeightBold}},
+									core.Text{ContentFunc: g.tourPlaceLb.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 13, FontWeight: core.FontWeightBold}},
+									core.Text{Content: "Côte d’Azur", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 56, FontWeight: core.FontWeightBold}},
+									core.Text{Content: "蔚蓝海岸　/　法国南部", Style: core.Style{Color: core.RGB(0xfff0d4), FontSize: 14}},
 								},
 							},
 							core.View{
 								PointerEvents: core.PointerEventsBoxNone,
-								Style:         core.Style{Direction: core.Row, Gap: 8},
+								Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 9},
 								Children: []core.Node{
-									hudButton("V 切换全景", func() { g.tourOverview = !g.tourOverview }),
-									hudButton("❮ 上一段", func() { g.tourTime = math.Max(0, g.tourTime-36) }),
-									hudSigButton(g.playPauseLbl, func() {
-										g.tourPaused = !g.tourPaused
-										if g.tourPaused {
-											g.playPauseLbl.Set("播放")
-										} else {
-											g.playPauseLbl.Set("暂停")
-										}
-									}, 0xffe4ae, 0x182b3a),
-									hudButton("下一段 ❯", func() { g.tourTime = math.Min(routeDuration, g.tourTime+36) }),
+									hudSigPill(g.tourViewLbl, g.toggleTourView, 0x132737, 0xfff9e9),
+									hudPill("❮", func() { g.tourStepStop(-1) }, 0x132737, 0xfff9e9),
+									hudSigPill(g.tourPlayLbl, g.toggleTourPlay, 0xfff7e4, 0x163041),
+									hudPill("❯", func() { g.tourStepStop(1) }, 0x132737, 0xfff9e9),
 								},
 							},
 						},
 					},
 					core.View{
 						PointerEvents: core.PointerEventsBoxNone,
-						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 12},
+						Style:         core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14},
 						Children: []core.Node{
-							core.Text{ContentFunc: g.replayTimeLb.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 13}},
-							progressBar(g.replayPct, 420),
-							core.Text{ContentFunc: g.replayDurLb.Get, Style: core.Style{Color: core.RGB(0xfff0d4), FontSize: 13}},
+							core.Text{ContentFunc: g.tourMeterLb.Get, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 12}},
+							seekableTimeline(g.tourPct, 520, func(frac float64) {
+								g.tourTime = frac * routeDuration
+							}),
+							core.Text{Content: "8.98 km", Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 12}},
 						},
 					},
 				},
@@ -772,54 +938,86 @@ func (g *nfs5Game) tourHUD() core.Node {
 	}
 }
 
-func progressBar(pct *core.Signal[float32], width float32) core.Node {
+func tricoloreFlag() core.Node {
+	return core.View{
+		Style: core.Style{Direction: core.Row},
+		Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pt(9), Height: core.Pt(15), Background: core.RGB(0x205292)}},
+			core.View{Style: core.Style{Width: core.Pt(9), Height: core.Pt(15), Background: core.RGB(0xfffff0)}},
+			core.View{Style: core.Style{Width: core.Pt(9), Height: core.Pt(15), Background: core.RGB(0xef634a)}},
+		},
+	}
+}
+
+func progressBar(pct *core.Signal[float32], width float32, colorHex uint32) core.Node {
 	return core.View{
 		PointerEvents: core.PointerEventsNone,
-		Style: core.Style{
-			Width:        core.Pt(core.Points(width)),
-			Height:       core.Pt(4),
-			Background:   core.RGBA(0xffffff, 0.34),
-			CornerRadius: 2,
-		},
+		Style:         core.Style{Width: core.Pt(core.Points(width)), Height: core.Pt(4), Background: core.RGBA(0xffffff, 0.34), CornerRadius: 2},
 		Children: []core.Node{
+			core.View{Style: core.Style{Width: core.Pt(core.Points(width * pct.Get())), Height: core.Pt(4), Background: core.RGB(colorHex), CornerRadius: 2}},
+		},
+	}
+}
+
+func rpmBar(pct *core.Signal[float32], red *core.Signal[bool], width float32) core.Node {
+	col := uint32(0xffbc66)
+	if red.Get() {
+		col = 0xff6044
+	}
+	return progressBar(pct, width, col)
+}
+
+func seekableTimeline(pct *core.Signal[float32], width float32, onSeek func(float64)) core.Node {
+	// 10 clickable segments across the timeline for instant scrubbing without native slider friction.
+	const segs = 20
+	segW := width / segs
+	btns := make([]core.Node, segs)
+	for i := 0; i < segs; i++ {
+		frac := (float64(i) + 0.5) / segs
+		btns[i] = base.Button{
+			Label:   fmt.Sprintf("seek-%d", i),
+			OnPress: func(core.PressEvent) { onSeek(frac) },
+			Style:   core.Style{Width: core.Pt(core.Points(segW)), Height: core.Pt(18)},
+		}
+	}
+	return core.View{
+		Style: core.Style{Width: core.Pt(core.Points(width)), Height: core.Pt(18), JustifyContent: core.JustifyCenter},
+		Children: []core.Node{
+			progressBar(pct, width, 0xffcf85),
 			core.View{
-				Style: core.Style{
-					Width:        core.Pt(core.Points(width * pct.Get())),
-					Height:       core.Pt(4),
-					Background:   core.RGB(0xffbd74),
-					CornerRadius: 2,
-				},
+				Style:    core.Style{Position: core.Absolute, Top: core.Pt(0), Left: core.Pt(0), Direction: core.Row},
+				Children: btns,
 			},
 		},
 	}
 }
 
-func hudButton(label string, onPress func()) core.Node {
+func hudPill(label string, onPress func(), bgHex, fgHex uint32) core.Node {
 	return base.Button{
 		Label:   label,
 		OnPress: func(core.PressEvent) { onPress() },
 		Style: core.Style{
-			Background:   core.RGBA(0x132737, 0.68),
-			Padding:      core.Symmetric(7, 12),
-			CornerRadius: 16,
+			Background:   core.RGBA(bgHex, 0.78),
+			Padding:      core.Symmetric(8, 15),
+			CornerRadius: 20,
 		},
 		Children: []core.Node{
-			core.Text{Content: label, Style: core.Style{Color: core.RGB(0xfff9e9), FontSize: 12}},
+			core.Text{Content: label, Style: core.Style{Color: core.RGB(fgHex), FontSize: 13, FontWeight: core.FontWeightBold}},
 		},
 	}
 }
 
-func hudSigButton(label *core.Signal[string], onPress func(), bgHex, fgHex uint32) core.Node {
+func hudSigPill(label *core.Signal[string], onPress func(), bgHex, fgHex uint32) core.Node {
 	return base.Button{
 		Label:   label.GetUntracked(),
 		OnPress: func(core.PressEvent) { onPress() },
 		Style: core.Style{
-			Background:   core.RGBA(bgHex, 0.88),
-			Padding:      core.Symmetric(7, 12),
-			CornerRadius: 16,
+			Background:   core.RGBA(bgHex, 0.78),
+			Padding:      core.Symmetric(8, 15),
+			CornerRadius: 20,
 		},
 		Children: []core.Node{
-			core.Text{ContentFunc: label.Get, Style: core.Style{Color: core.RGB(fgHex), FontSize: 12, FontWeight: core.FontWeightBold}},
+			core.Text{ContentFunc: label.Get, Style: core.Style{Color: core.RGB(fgHex), FontSize: 13, FontWeight: core.FontWeightBold}},
 		},
 	}
 }

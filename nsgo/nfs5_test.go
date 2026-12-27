@@ -98,4 +98,23 @@ func TestReplayDirectorAndEngineAudio(t *testing.T) {
 		t.Fatalf("combustion loop too quiet: peak=%f", peak)
 	}
 	t.Logf("Engine audio loop: %d samples, peak=%.3f", len(loop), peak)
+
+	demo := runDemonstration()
+	if demo == nil || demo.Duration < 200 {
+		t.Fatalf("expected full ~4:46 demonstration tape, got dur=%.1fs", demo.Duration)
+	}
+	tripodCount, holdCount := 0, 0
+	for _, sh := range demo.Shots {
+		if sh.HasTrip {
+			tripodCount++
+		}
+		if sh.HasHold {
+			holdCount++
+		}
+	}
+	if tripodCount < 10 {
+		t.Fatalf("expected >=10 roadside tripod shots in demo, got %d (total shots=%d)", tripodCount, len(demo.Shots))
+	}
+	t.Logf("Full B-demo cinema tape: %.1fs (%.2f min), %d frames, %d shots (%d tripods, %d corner holds)",
+		demo.Duration, demo.Duration/60.0, len(demo.Frames), len(demo.Shots), tripodCount, holdCount)
 }
