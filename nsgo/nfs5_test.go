@@ -133,68 +133,104 @@ func TestReplayDirectorAndEngineAudio(t *testing.T) {
 	if demo == nil || demo.Duration < 200 {
 		t.Fatalf("expected full ~4:46 demonstration tape, got dur=%.1fs", demo.Duration)
 	}
+	// 1. LAUNCH CHECK (t = 0 .. 5.5s): Car MUST be focused right inside the camera frame from t = 0.00s!
+	if demo.Shots[0].Name != "发车特写" {
+		t.Fatalf("expected opening shot at t=0 to be 发车特写 focused on launching R32, got %q", demo.Shots[0].Name)
+	}
+	for _, probeT := range []float64{0.0, 0.4, 1.0, 1.8, 2.5, 3.8, 5.2} {
+		fp := demo.sample(probeT)
+		sh := demo.shotAt(probeT)
+		camP, _, _, inside := directReplayCamera(fp, sh, 16.0/9.0)
+		if !inside && !isInCameraFrustum(camP, fp.Pos) {
+			t.Fatalf("launch sequence at t=%.2fs (shot %q) LOST focus on the car!", probeT, sh.Name)
+		}
+	}
+
+	// 2. FULL-FILM CINEMATOGRAPHY AUDIT:
+	// - Fixed roadside tripods dominate (>=75% of shots)
+	// - Zero consecutive duplicate shot types
+	// - S弯候车 deployed specifically at major S-bends (8..20 times across 8.98 km), verified unseen-approach -> >1.8s carving
+	// - Car-focused shots keep the R32 on-screen from frame 1 (>85% total movie car-on-screen time!)
 	tripodCount := 0
 	counts := map[string]int{}
 	fixedSeconds := 0.0
-	verifiedReveal := 0
-	lastFixedName := ""
+	verifiedSBends := 0
+	lastShotName := ""
 	for i, sh := range demo.Shots {
 		endT := demo.Duration
 		if i+1 < len(demo.Shots) {
 			endT = demo.Shots[i+1].Start
 		}
 		dur := endT - sh.Start
+		if sh.Name == lastShotName {
+			t.Fatalf("shot %d repeated consecutive shot type %q at %.1fs!", i, sh.Name, sh.Start)
+		}
+		lastShotName = sh.Name
 		counts[sh.Name]++
 		if sh.HasTrip {
-			if sh.Name == lastFixedName {
-				t.Fatalf("shot %d repeated consecutive fixed camera angle %q at %.1fs!", i, sh.Name, sh.Start)
-			}
-			lastFixedName = sh.Name
 			tripodCount++
 			fixedSeconds += dur
-		} else {
-			lastFixedName = ""
 		}
-		if sh.HasTrip && dur >= 2.5 {
-			// At +0.95s into the shot: car MUST be off-screen while approaching engine sound is clearly audible!
-			fEarly := demo.sample(sh.Start + 0.95)
-			camE, gainE, dopE, _ := directReplayCamera(fEarly, sh, 16.0/9.0)
-			offScreenEarly := !isInCameraFrustum(camE, fEarly.Pos)
-			if gainE < 0.18 {
-				t.Fatalf("shot %d (%s @ %.1fs) engine gain too quiet during unseen approach: %.3f", i, sh.Name, sh.Start, gainE)
+		if sh.Name == "S弯候车" {
+			if sh.Start < 7.0 {
+				t.Fatalf("S弯候车 placed too early during launch at %.1fs", sh.Start)
 			}
-			// Between +1.45s and endT: car MUST enter the locked camera frame!
-			onScreenLater := false
-			for probe := sh.Start + 1.45; probe <= endT-0.05; probe += 0.08 {
-				fp := demo.sample(probe)
+			fEarly := demo.sample(sh.Start + 0.75)
+			camE, gainE, dopE, _ := directReplayCamera(fEarly, sh, 16.0/9.0)
+			if isInCameraFrustum(camE, fEarly.Pos) {
+				t.Fatalf("S弯候车 @ %.1fs had car already in frame at +0.75s", sh.Start)
+			}
+			if gainE < 0.20 || dopE <= 1.0 {
+				t.Fatalf("S弯候车 @ %.1fs expected audible approaching Doppler engine (gain=%.2f dop=%.3f)", sh.Start, gainE, dopE)
+			}
+			// After emerging around the S-bend (~1.6s), car must stay cleanly on-screen carving the second apex!
+			onScreenSamples := 0
+			for p := sh.HoldEnd + 0.20; p <= endT-0.15; p += 0.20 {
+				fp := demo.sample(p)
 				camP, _, _, _ := directReplayCamera(fp, sh, 16.0/9.0)
 				if isInCameraFrustum(camP, fp.Pos) {
-					onScreenLater = true
-					break
+					onScreenSamples++
 				}
 			}
-			if offScreenEarly && onScreenLater && dopE > 1.0 {
-				verifiedReveal++
+			if onScreenSamples < 6 {
+				t.Fatalf("S弯候车 @ %.1fs car did not stay on-screen through the S-bend apex (samples=%d)", sh.Start, onScreenSamples)
+			}
+			verifiedSBends++
+		} else if sh.HasTrip && dur >= 1.5 {
+			// Every car-focused fixed shot MUST have the R32 inside the frame right when the cut opens!
+			fOpen := demo.sample(sh.Start + 0.05)
+			camO, _, _, _ := directReplayCamera(fOpen, sh, 16.0/9.0)
+			if !isInCameraFrustum(camO, fOpen.Pos) {
+				t.Fatalf("car-focused fixed shot %d (%s @ %.1fs) opened WITHOUT the car in frame!", i, sh.Name, sh.Start)
 			}
 		}
 	}
+
+	onScreenChecks, totalChecks := 0, 0
+	for p := 0.0; p <= demo.Duration-0.5; p += 0.25 {
+		fp := demo.sample(p)
+		sh := demo.shotAt(p)
+		camP, _, _, inside := directReplayCamera(fp, sh, 16.0/9.0)
+		totalChecks++
+		if inside || isInCameraFrustum(camP, fp.Pos) {
+			onScreenChecks++
+		}
+	}
+	onScreenPct := float64(onScreenChecks) / float64(totalChecks) * 100.0
 	fixedRatio := float64(tripodCount) / float64(len(demo.Shots)) * 100.0
 	fixedTimeRatio := fixedSeconds / demo.Duration * 100.0
-	if fixedRatio < 80.0 || fixedTimeRatio < 80.0 {
-		t.Fatalf("expected fixed pre-staged shots to dominate (>=80%% count & time), got %.1f%% count, %.1f%% time", fixedRatio, fixedTimeRatio)
+	if fixedRatio < 75.0 || fixedTimeRatio < 75.0 {
+		t.Fatalf("expected fixed roadside cameras >=75%%, got %.1f%% count, %.1f%% time", fixedRatio, fixedTimeRatio)
 	}
-	frontCnt := counts["正面候车"]
-	sideCnt := counts["侧面横掠"]
-	diagCnt := counts["斜前候车"]
-	rearCnt := counts["顺向空镜"]
-	if frontCnt < 12 || sideCnt < 12 || diagCnt < 12 {
-		t.Fatalf("expected rich mix of front/side/3-4 front fixed cameras (>=12 each), got front=%d side=%d diag=%d rear=%d",
-			frontCnt, sideCnt, diagCnt, rearCnt)
+	if verifiedSBends < 8 || verifiedSBends > 22 {
+		t.Fatalf("expected 8..22 curated big S-bend pre-staged shots, got %d", verifiedSBends)
 	}
-	if float64(rearCnt)/float64(tripodCount) > 0.25 {
-		t.Fatalf("too many rear fixed shots (%d / %d) — must stay <=25%% to avoid rear-view fatigue!", rearCnt, tripodCount)
+	if onScreenPct < 85.0 {
+		t.Fatalf("expected R32 on-screen >=85%% of film duration, got %.1f%%", onScreenPct)
 	}
-	t.Logf("Full B-demo cinema tape: %.1fs, %d shots -> %d pre-staged fixed (%.1f%% count, %.1f%% screen time): 正面候车=%d, 侧面横掠=%d, 斜前候车=%d, 顺向空镜=%d | verified ~2s off-screen->reveal=%d/%d",
-		demo.Duration, len(demo.Shots), tripodCount, fixedRatio, fixedTimeRatio,
-		frontCnt, sideCnt, diagCnt, rearCnt, verifiedReveal, tripodCount)
+	if counts["长焦迎头"] < 10 || counts["路侧横摇"] < 12 || counts["弯心定机"] < 10 {
+		t.Fatalf("expected rich front/side/apex variety, got counts=%v", counts)
+	}
+	t.Logf("Automotive cinema tape: %.1fs, %d shots -> %d fixed tripods (%.1f%% count, %.1f%% time), car on-screen %.1f%% | breakdown=%v (verified S-bends=%d)",
+		demo.Duration, len(demo.Shots), tripodCount, fixedRatio, fixedTimeRatio, onScreenPct, counts, verifiedSBends)
 }

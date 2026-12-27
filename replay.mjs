@@ -1,4 +1,4 @@
-import {x,y,smooth,end as routeEnd} from './route.mjs'
+import {x,y,smooth,start as routeStart,end as routeEnd} from './route.mjs'
 import {tangent} from './drive.mjs'
 
 // Keep wheel rotation unwrapped. At race speeds it can turn more than
@@ -34,7 +34,7 @@ export function recording(initial){
   return {capture,review}
 }
 
-const onboardSequence=['车内','车头特写','侧后特写']
+const rollingSequence=['侧前领航','侧翼跟拍','车头特写','车内']
 
 function findSampleIndex(samples,goal){
   let lo=0,hi=samples.length-1
@@ -70,108 +70,153 @@ function pointInFixedFrustum(camPos,look,vfovDeg,aspect,pt){
   return nx<=1&&ny<=1
 }
 
-// Four distinct 100%-locked fixed-tripod styles rotating without back-to-back repetition:
-// 0 = 正面候车 (front oncoming), 1 = 侧面横掠 (side profile), 2 = 斜前候车 (3/4 front-side), 3 = 顺向空镜 (rear fly-by)
-function buildFixedCandidate(samples,passIdx,kind,sideSign,minStart){
-  const pass=samples[passIdx]
-  const s=pass.s
-  const inGallery=s>-2315&&s<-2005
-  const inVillage=s>295&&s<550
-  if(inVillage&&sideSign<0)sideSign=1
-  const aspect=16/9
+function roadHeadingAt(s){
+  return Math.atan2(x(s+1.5)-x(s-1.5),3.0)
+}
+
+function sBendInfo(s){
+  if((s>-2325&&s<-1995)||(s>260&&s<580))return null
+  const h0=roadHeadingAt(s-170),h1=roadHeadingAt(s-78),h2=roadHeadingAt(s+14)
+  const turn1=h1-h0,turn2=h2-h1
+  if(turn1*turn2<0&&Math.abs(turn1)>=.14&&Math.abs(turn2)>=.14&&Math.abs(turn1-turn2)>=.38){
+    return turn2>0?-1:1
+  }
+  return null
+}
+
+function hasClearSightline(camPos,carPos){
+  const tx=carPos[0],ty=carPos[1]+.55,tz=carPos[2]
+  for(let step=1;step<=6;step++){
+    const u=step/7
+    const px=camPos[0]+(tx-camPos[0])*u
+    const py=camPos[1]+(ty-camPos[1])*u
+    const pz=camPos[2]+(tz-camPos[2])*u
+    const su=-pz
+    const lat=px-x(su),h=py-y(su)
+    if(h<.18)return false
+    if(su>-2315&&su<-2005){
+      if(Math.abs(lat)>4.55||h>4.15)return false
+    }else if(su>300&&su<550){
+      if(lat<-7.5)return false
+    }else if(lat<-5.35){
+      return false
+    }
+  }
+  return true
+}
+
+function buildSBendShot(samples,startT){
   const endAll=samples.at(-1).time
+  if(startT<7.5||startT+3.5>endAll)return null
+  const aspect=16/9
+  for(let dt=2.95;dt<=4.25;dt+=.18){
+    const passIdx=findSampleIndex(samples,startT+dt)
+    if(passIdx>=samples.length-3)break
+    const pass=samples[passIdx]
+    if(pass.speed<10||pass.s>=routeEnd-25)continue
+    const outSide=sBendInfo(pass.s)
+    if(outSide==null)continue
+    for(const sideSign of [outSide,-outSide]){
+      const lat=sideSign*4.42,h=sideSign<0?1.68:1.28
+      const camPos=[x(pass.s)+lat,y(pass.s)+h,-pass.s]
+      const appearT=startT+1.55
+      const appearP=framePos(samples[findSampleIndex(samples,appearT)])
+      const earlyP=framePos(samples[findSampleIndex(samples,startT+.80)])
+      const midP=framePos(samples[findSampleIndex(samples,(appearT+pass.time)*.5)])
+      if(!hasClearSightline(camPos,appearP)||!hasClearSightline(camPos,midP))continue
+      const holdFOV=15
+      const halfHFOV=Math.atan(Math.tan(holdFOV*Math.PI/360)*aspect)
+      const ex=earlyP[0]-camPos[0],ez=earlyP[2]-camPos[2]
+      const ax=appearP[0]-camPos[0],az=appearP[2]-camPos[2]
+      const bEarly=Math.atan2(ex,-ez),bAppear=Math.atan2(ax,-az)
+      let diff=bEarly-bAppear
+      while(diff>Math.PI)diff-=2*Math.PI
+      while(diff<-Math.PI)diff+=2*Math.PI
+      if(Math.abs(diff)<.055)continue
+      const sign=diff<0?-1:1
+      const offsetAngle=Math.max(.05,halfHFOV*.92-Math.min(halfHFOV*.75,Math.abs(diff)*.55))
+      const bAim=bAppear-sign*offsetAngle
+      const distXZ=Math.hypot(ax,az)
+      const aim=[camPos[0]+Math.sin(bAim)*distXZ,appearP[1]+.54,camPos[2]-Math.cos(bAim)*distXZ]
+      if(!pointInFixedFrustum(camPos,aim,holdFOV,aspect,earlyP)&&pointInFixedFrustum(camPos,aim,holdFOV,aspect,appearP)){
+        return {
+          shot:{start:startT,name:'S弯候车',tripod:[pass.s,lat,h],baseFOV:32,hold:{aim,end:appearT,fov:holdFOV}},
+          endT:Math.min(endAll,pass.time+.42)
+        }
+      }
+    }
+  }
+  return null
+}
+
+function buildCarFocusedFixed(samples,startT,kind,sideSign){
+  const endAll=samples.at(-1).time
+  const startFr=samples[findSampleIndex(samples,startT)]
+  const startP=framePos(startFr)
 
   if(kind===0){
-    const startT=pass.time-2.15
-    if(startT<minStart||pass.time+.35>endAll)return null
-    const appearP=framePos(samples[findSampleIndex(samples,pass.time-.42)])
-    const earlyP=framePos(samples[findSampleIndex(samples,startT+1.10)])
-    const lat=sideSign*(inGallery?4.05:4.50)
-    const h=sideSign<0&&!inGallery?1.65:1.12
+    const pass=samples[findSampleIndex(samples,startT+2.85)]
+    if(pass.time-startT<2.0||pass.time>endAll-.2||pass.s>=routeEnd-10)return null
+    const s=pass.s,inGallery=s>-2315&&s<-2005
+    if(s>295&&s<550&&sideSign<0)sideSign=1
+    const lat=sideSign*(inGallery?3.95:4.15)
+    const h=sideSign<0&&!inGallery?1.48:1.05
     const camPos=[x(s)+lat,y(s)+h,-s]
-    const fov=23
-    const lookS=s-14
-    const candidates=[
-      [x(lookS)-sideSign*2.8,y(lookS)+.52,-lookS],
-      [x(lookS)-sideSign*4.2,y(lookS)+.52,-lookS],
-      [appearP[0]-sideSign*3.4,appearP[1]+.52,appearP[2]],
-      [appearP[0]+sideSign*3.4,appearP[1]+.52,appearP[2]],
-      [appearP[0]-sideSign*6.0,appearP[1]+.52,appearP[2]],
-      [appearP[0]+sideSign*6.0,appearP[1]+.52,appearP[2]]
-    ]
-    for(const look of candidates){
-      if(!pointInFixedFrustum(camPos,look,fov,aspect,earlyP)&&pointInFixedFrustum(camPos,look,fov,aspect,appearP)){
-        return {
-          shot:{start:startT,name:'正面候车',tripod:[s,lat,h],fixed:{look,fov}},
-          endT:Math.min(endAll,pass.time+.38)
-        }
-      }
+    const midP=framePos(samples[findSampleIndex(samples,startT+1.35)])
+    if(!hasClearSightline(camPos,startP)||!hasClearSightline(camPos,midP))return null
+    const endT=Math.min(endAll,pass.time-.08)
+    if(endT-startT<2.1)return null
+    return {
+      shot:{start:startT,name:'长焦迎头',tripod:[s,lat,h],baseFOV:15,zoomTrack:true,leadBias:0},
+      endT
     }
-  }else if(kind===1){
-    if(inGallery)return null
-    const startT=pass.time-2.05
-    if(startT<minStart||pass.time+.95>endAll)return null
-    const inMeadow=s>1180&&s<1920
-    const inAlpine=s<=-2450
-    let useSide=sideSign,lat=11,h=2.35,fov=33
-    if(inAlpine){
-      lat=useSide*6.0;h=1.90;fov=38
-    }else if(!inMeadow){
-      useSide=1;lat=11.0;h=2.45
-    }else{
-      lat=useSide*10.4;h=2.25
-    }
+  }
+  if(kind===1){
+    const pass=samples[findSampleIndex(samples,startT+2.15)]
+    const s=pass.s
+    if(pass.time-startT<1.6||pass.time+.55>endAll||(s>-2315&&s<-2005)||s>=routeEnd-10)return null
+    const inMeadow=s>1180&&s<1920,inAlpine=s<=-2450
+    let lat=10.8,h=2.45,fov=27
+    if(inAlpine){lat=sideSign*5.8;h=1.85;fov=34}
+    else if(inMeadow){lat=sideSign*10.2;h=2.20;fov=27}
     const camPos=[x(s)+lat,y(s)+h,-s]
-    const lookS=s-2.5
-    const look=[x(lookS)-useSide*2.5,y(lookS)+.82,-lookS]
-    const earlyP=framePos(samples[findSampleIndex(samples,startT+1.15)])
-    const passP=framePos(samples[findSampleIndex(samples,pass.time)])
-    if(!pointInFixedFrustum(camPos,look,fov,aspect,earlyP)&&pointInFixedFrustum(camPos,look,fov,aspect,passP)){
-      return {
-        shot:{start:startT,name:'侧面横掠',tripod:[s,lat,h],fixed:{look,fov}},
-        endT:Math.min(endAll,pass.time+.95)
-      }
+    if(!hasClearSightline(camPos,startP)||!hasClearSightline(camPos,framePos(pass)))return null
+    return {
+      shot:{start:startT,name:'路侧横摇',tripod:[s,lat,h],baseFOV:fov,leadBias:.85},
+      endT:Math.min(endAll,pass.time+.58)
     }
-  }else if(kind===2){
-    const startT=pass.time-2.15
-    if(startT<minStart||pass.time+.75>endAll)return null
-    let lat=sideSign<0?-5.15:5.85
-    if(inGallery)lat=sideSign*4.15
-    const h=inGallery?1.35:1.65
+  }
+  if(kind===2){
+    const pass=samples[findSampleIndex(samples,startT+2.30)]
+    const s=pass.s
+    if(pass.time-startT<1.7||pass.time+.35>endAll||s>=routeEnd-10)return null
+    const inGallery=s>-2315&&s<-2005
+    if(s>295&&s<550&&sideSign<0)sideSign=1
+    const lat=sideSign*(inGallery?4.0:4.35)
+    const h=sideSign<0&&!inGallery?1.22:.82
     const camPos=[x(s)+lat,y(s)+h,-s]
-    const lookS=s-11
-    const fov=30
-    for(const crossBias of [-sideSign*4.5,-sideSign*7.5,sideSign*3.5,-sideSign*10.5]){
-      const look=[x(lookS)+crossBias,y(lookS)+.78,-lookS]
-      const earlyP=framePos(samples[findSampleIndex(samples,startT+1.10)])
-      const appearP=framePos(samples[findSampleIndex(samples,pass.time-.28)])
-      if(!pointInFixedFrustum(camPos,look,fov,aspect,earlyP)&&pointInFixedFrustum(camPos,look,fov,aspect,appearP)){
-        return {
-          shot:{start:startT,name:'斜前候车',tripod:[s,lat,h],fixed:{look,fov}},
-          endT:Math.min(endAll,pass.time+.75)
-        }
-      }
+    const midP=framePos(samples[findSampleIndex(samples,startT+1.15)])
+    if(!hasClearSightline(camPos,startP)||!hasClearSightline(camPos,midP))return null
+    return {
+      shot:{start:startT,name:'弯心定机',tripod:[s,lat,h],baseFOV:18.5,zoomTrack:true,leadBias:.50},
+      endT:Math.min(endAll,pass.time+.35)
     }
-  }else if(kind===3){
-    const startT=pass.time-2.05
-    if(startT<minStart||pass.time+1.85>endAll)return null
-    const lat=sideSign*4.35
-    const h=!inGallery&&sideSign>0?2.15:1.55
+  }
+  if(kind===3){
+    const s=Math.max(routeStart+5,startFr.s-9.0)
+    if(startT+2.35>endAll||s>=routeEnd-45)return null
+    const inGallery=s>-2315&&s<-2005,inMeadow=s>1180&&s<1920
+    let lat=inMeadow&&sideSign<0?-5.2:5.35,h=3.65
+    if(inGallery){lat=sideSign*4.05;h=1.85}
     const camPos=[x(s)+lat,y(s)+h,-s]
-    const lookAhead=inGallery?25:36
-    const lookS=Math.min(routeEnd+40,s+lookAhead)
-    let biasX=-lat*.25
-    if(s>-220&&s<90)biasX+=5.5
-    else if(s>3180&&s<3300)biasX+=4.5
-    const look=[x(lookS)+biasX,y(lookS)+1.0,-lookS]
-    const fov=38
-    const earlyP=framePos(samples[findSampleIndex(samples,startT+1.15)])
-    const afterP=framePos(samples[findSampleIndex(samples,pass.time+.45)])
-    if(!pointInFixedFrustum(camPos,look,fov,aspect,earlyP)&&pointInFixedFrustum(camPos,look,fov,aspect,afterP)){
-      return {
-        shot:{start:startT,name:'顺向空镜',tripod:[s,lat,h],fixed:{look,fov}},
-        endT:Math.min(endAll,pass.time+1.85)
-      }
+    const endT=Math.min(endAll,startT+2.45)
+    const endP=framePos(samples[findSampleIndex(samples,endT-.15)])
+    if(!hasClearSightline(camPos,startP)||!hasClearSightline(camPos,endP))return null
+    const lookS=Math.min(routeEnd+35,startFr.s+45)
+    const biasX=s>-220&&s<90?6.5:s>3180&&s<3320?5.0:0
+    return {
+      shot:{start:startT,name:'远景送车',tripod:[s,lat,h],baseFOV:34,vista:[x(lookS)+biasX,y(lookS)+1.1,-lookS]},
+      endT
     }
   }
   return null
@@ -180,38 +225,66 @@ function buildFixedCandidate(samples,passIdx,kind,sideSign,minStart){
 function cut(samples){
   if(!samples.length)return [{start:0,name:'追随'}]
   const shots=[]
-  let cursor=0,onboardIdx=0,fixedRun=0,lastKind=-1,sideToggle=-1
-  const cycle=[0,1,2,0,3,1,2]
-  let cyclePos=0
-  function fillOnboard(until){
+  const endAll=samples.at(-1).time
+  let cursor=0,rollingIdx=0,fixedRun=0,lastName='',sideToggle=-1,lastSBendEnd=-20
+
+  function addRolling(dur){
+    const until=Math.min(endAll,cursor+dur)
     if(until-cursor<.45)return
-    shots.push({start:cursor,name:onboardSequence[onboardIdx++%onboardSequence.length]})
+    let name=rollingSequence[rollingIdx++%rollingSequence.length]
+    if(name===lastName)name=rollingSequence[rollingIdx++%rollingSequence.length]
+    shots.push({start:cursor,name})
+    lastName=name
     cursor=until
     fixedRun=0
-    lastKind=-1
   }
-  const endAll=samples.at(-1).time
-  while(cursor<endAll-3.2){
-    if(fixedRun>=8&&cursor+5.5<endAll){
-      fillOnboard(cursor+2.3)
+
+  // 1. Launch Focus (t=0): focus directly on the R32 on the starting line!
+  const s0=samples[0].s,launchTargetS=s0+10.5
+  let launchPassIdx=-1
+  for(let i=1;i<samples.length;i++){
+    if(samples[i].time>4.2)break
+    if(samples[i].s>=launchTargetS){launchPassIdx=i;break}
+  }
+  if(launchPassIdx>0&&endAll>3.2){
+    const launchEnd=Math.min(endAll,samples[launchPassIdx].time+.70)
+    shots.push({start:0,name:'发车特写',tripod:[launchTargetS,-3.25,.88],baseFOV:24,zoomTrack:true,leadBias:.20})
+    lastName='发车特写'
+    cursor=launchEnd
+    if(endAll-cursor>3.6)addRolling(3.0)
+  }else{
+    addRolling(Math.min(endAll,3.2))
+  }
+
+  // 2. Main Route: Fixed roadside tripods dominate, with S弯候车 at major S-bends!
+  const cycle=[0,1,2,1,0,3,2]
+  let cyclePos=0
+  while(cursor<endAll-2.8){
+    if(fixedRun>=5&&cursor+5.0<endAll){
+      addRolling(2.6)
       continue
     }
-    const targetPassT=shots.length?cursor+2.18:Math.min(endAll*.5,2.4)
-    let passIdx=findSampleIndex(samples,targetPassT)
-    while(passIdx<samples.length-1&&samples[passIdx].speed<6&&samples[passIdx].time<3.5)passIdx++
-    if(passIdx>=samples.length-2||samples[passIdx].s>=routeEnd-5)break
-
+    if(cursor-lastSBendEnd>=13.0&&lastName!=='S弯候车'){
+      const sb=buildSBendShot(samples,cursor)
+      if(sb){
+        shots.push(sb.shot)
+        cursor=sb.endT
+        lastSBendEnd=sb.endT
+        lastName=sb.shot.name
+        sideToggle=-sideToggle
+        fixedRun++
+        continue
+      }
+    }
     let placed=false
     for(let attempt=0;attempt<cycle.length;attempt++){
       const kind=cycle[(cyclePos+attempt)%cycle.length]
-      if(kind===lastKind)continue
       for(const side of [sideToggle,-sideToggle]){
-        const cand=buildFixedCandidate(samples,passIdx,kind,side,cursor-.05)
-        if(cand){
-          cand.shot.start=shots.length?cursor:0
+        const cand=buildCarFocusedFixed(samples,cursor,kind,side)
+        if(cand&&cand.shot.name!==lastName){
           shots.push(cand.shot)
           cursor=cand.endT
-          lastKind=kind
+          lastName=cand.shot.name
           sideToggle=-side
           cyclePos=(cyclePos+attempt+1)%cycle.length
           fixedRun++
@@ -221,13 +294,12 @@ function cut(samples){
       }
       if(placed)break
     }
-    if(!placed)fillOnboard(Math.min(endAll,cursor+2.0))
+    if(!placed)addRolling(2.4)
   }
-  const finish=samples.at(-1).finishTime
-  if(finish!=null&&endAll>cursor){
-    shots.push({start:cursor,name:'侧后特写'})
+  if(samples.at(-1).finishTime!=null&&endAll>cursor+.2){
+    shots.push({start:cursor,name:'侧前领航'})
   }else if(!shots.length){
-    shots.push({start:0,name:'追随'})
+    shots.push({start:0,name:'侧前领航'})
   }
   return shots
 }
@@ -237,6 +309,7 @@ export function direct(cam,car,shot){
   const {s,offset,heading,time,speed}=car
   const cx=x(s)+offset,cz=-s,cy=y(s)
   const angle=.7*tangent(s)+.3*heading
+  const fx=Math.sin(heading),fz=-Math.cos(heading)
   let fov=40,gain=1,doppler=1
   const drift=Math.sin(time*.64)
   if(shot.tripod){
@@ -245,31 +318,38 @@ export function direct(cam,car,shot){
     cam.position.set(ex,ey,ez)
     const dx=ex-cx,dy=ey-(cy+.45),dz=ez-cz
     const range=Math.hypot(dx,dy,dz)
-    const cutIn=smooth(shot.start,shot.start+.22,time)
-    gain=cutIn*Math.min(1,.16+22/(range+14))
+    const cutIn=smooth(shot.start,shot.start+.18,time)
+    gain=cutIn*Math.min(1,.20+24/(range+12))
     if(range>.5&&speed>1){
-      const vx=Math.sin(heading)*speed,vz=-Math.cos(heading)*speed
+      const vx=fx*speed,vz=fz*speed
       const radial=Math.max(-48,Math.min(48,(vx*dx+vz*dz)/range))
       doppler=Math.max(.88,Math.min(1.13,343/(343-radial)))
     }
-    if(shot.fixed){
-      cam.lookAt(...shot.fixed.look)
-      fov=shot.fixed.fov
-    }else if(shot.hold){
-      const pan=smooth(shot.hold.time-.10,shot.hold.time+.85,time)
+    const lead=shot.leadBias??0
+    const ax=cx+fx*lead,ay=cy+.68,az=cz+fz*lead
+    if(shot.hold){
+      const pan=smooth(shot.hold.end-.15,shot.hold.end+1.05,time)
       const [hx,hy,hz]=shot.hold.aim
-      cam.lookAt(hx+(cx-hx)*pan,hy+(cy+.72-hy)*pan,hz+(cz-hz)*pan)
-      const passFOV=Math.min(68,16+210/Math.max(range,2.5))
-      fov=shot.hold.fov*(1-pan)+passFOV*pan
+      cam.lookAt(hx+(ax-hx)*pan,hy+(ay-hy)*pan,hz+(az-hz)*pan)
+      const trackFOV=Math.max(22,Math.min(35,17+160/(range+5)))
+      fov=shot.hold.fov*(1-pan)+trackFOV*pan
+    }else if(shot.vista){
+      const [vx,vy,vz]=shot.vista
+      cam.lookAt(ax*.78+vx*.22,ay*.78+vy*.22,az*.78+vz*.22)
+      fov=shot.baseFOV??34
     }else{
-      cam.lookAt(cx,cy+.72,cz)
-      fov=Math.min(72,14+220/Math.max(range,2))
+      cam.lookAt(ax,ay,az)
+      const base=shot.baseFOV??28
+      fov=shot.zoomTrack?Math.max(base,Math.min(36,base-1.5+170/(range+5))):base
     }
   }else{
+    const sideWing=s>-2315&&s<-2005?-2.85:-3.65
     const rigs={
+      '侧前领航':[6.0+.6*drift,-2.15,.88+.18*drift,32],
       '领航':[7.8+drift,-2.2,1.18+.28*drift,31],
+      '侧翼跟拍':[.35+.25*drift,sideWing,.80+.10*drift,36],
       '追随':[-8.6,1.35*drift,2.65,40],
-      '车头特写':[4.56+.4*drift,.84+.34*drift,.65+.12*drift,34],
+      '车头特写':[4.5+.35*drift,1.02+.28*drift,.66+.10*drift,34],
       '侧后特写':[-4.4,-2.25+.36*drift,1.02,37],
       '俯拍':[-10,2.8*drift,6.7,43]
     }
@@ -277,8 +357,8 @@ export function direct(cam,car,shot){
     const station=s+forward*Math.cos(angle)-side*Math.sin(angle)
     const lateral=cx+forward*Math.sin(angle)+side*Math.cos(angle)-x(station)
     cam.position.set(x(station)+Math.max(-4.45,Math.min(4.45,lateral)),y(station)+h,-station)
-    const focus=shot.name==='车头特写'?1.5:shot.name==='侧后特写'?-1.1:0
-    cam.lookAt(cx+focus*Math.sin(heading),y(s+focus*Math.cos(heading))+.72,cz-focus*Math.cos(heading))
+    const focus=shot.name==='车头特写'?1.35:shot.name==='侧前领航'?.45:shot.name==='侧后特写'?-1.1:0
+    cam.lookAt(cx+focus*fx,y(s+focus*Math.cos(heading))+.72,cz+focus*fz)
     fov=lens
   }
   cam.fov=Math.min(105,2*Math.atan(Math.tan(fov*Math.PI/360)*Math.max(1,1.6/cam.aspect))*180/Math.PI)
