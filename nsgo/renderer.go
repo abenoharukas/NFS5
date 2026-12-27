@@ -10,7 +10,7 @@ import (
 	"github.com/nsgo-dev/nsgo/gpu"
 )
 
-const skyHex = 0x8fc2e8
+const skyHex = 0x88c2ec
 
 type renderer struct {
 	coast    *coastWorld
@@ -21,12 +21,18 @@ type renderer struct {
 	fog       *render3d.GPUFogBuffer
 	layout    *gpu.BindGroupLayout
 	worldPipe *gpu.Pipeline
+	skyPipe   *gpu.Pipeline
 	carPipe   *gpu.Pipeline
 
-	worldMesh *render3d.GPUColoredMesh
-	seaMesh   *render3d.GPUColoredMesh
-	worldDraw *render3d.PBRDrawBuffer
-	seaDraw   *render3d.PBRDrawBuffer
+	worldMesh  *render3d.GPUColoredMesh
+	seaMesh    *render3d.GPUColoredMesh
+	skyMesh    *render3d.GPUColoredMesh
+	shadowMesh *render3d.GPUColoredMesh
+
+	worldDraw  *render3d.PBRDrawBuffer
+	seaDraw    *render3d.PBRDrawBuffer
+	skyDraw    *render3d.PBRDrawBuffer
+	shadowDraw *render3d.PBRDrawBuffer
 
 	carMeshes []*render3d.GPUMesh
 	carDraws  []*render3d.PBRDrawBuffer
@@ -39,8 +45,22 @@ func newRenderer(coast *coastWorld, carParts []modelPart) *renderer {
 func (r *renderer) ready() bool {
 	return r.worldPipe != nil && r.worldPipe.Valid() &&
 		r.carPipe != nil && r.carPipe.Valid() &&
+		r.skyPipe != nil && r.skyPipe.Valid() &&
 		r.cam != nil && r.cam.Buffer().Valid() &&
 		r.lights.Valid() && r.fog.Valid()
+}
+
+func buildContactShadowMesh() render3d.ColoredMesh {
+	var cb colorBuilder
+	c := math3d.Vec4{X: 0.04, Y: 0.035, Z: 0.05, W: 1}
+	cb.quad(
+		math3d.Vec3{X: -1.12, Y: 0.03, Z: 2.38},
+		math3d.Vec3{X: 1.12, Y: 0.03, Z: 2.38},
+		math3d.Vec3{X: 1.12, Y: 0.03, Z: -2.38},
+		math3d.Vec3{X: -1.12, Y: 0.03, Z: -2.38},
+		c,
+	)
+	return cb.build()
 }
 
 func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
@@ -53,13 +73,13 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 	}
 	rig := render3d.LightRig{
 		Ambient: render3d.AmbientLight{
-			Color:     math3d.Vec3{X: 0.48, Y: 0.62, Z: 0.80},
-			Intensity: 0.85,
+			Color:     math3d.Vec3{X: 0.50, Y: 0.65, Z: 0.84},
+			Intensity: 0.92,
 		},
 		Directional: []render3d.DirectionalLight{{
 			Direction: math3d.Vec3{X: -0.45, Y: -0.78, Z: 0.42},
 			Color:     math3d.Vec3{X: 1.0, Y: 0.96, Z: 0.86},
-			Intensity: 2.8,
+			Intensity: 2.9,
 		}},
 	}
 	lights, err := render3d.NewLightBuffer(cx, dev, rig, render3d.LightBufferOptions{
@@ -72,10 +92,10 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 
 	fogCfg := render3d.Fog{
 		Mode:       render3d.FogLinear,
-		Color:      math3d.Vec3{X: 0.42, Y: 0.63, Z: 0.85},
-		Start:      160,
-		End:        1200,
-		MaxOpacity: 0.88,
+		Color:      math3d.Vec3{X: 0.48, Y: 0.70, Z: 0.90},
+		Start:      190,
+		End:        1280,
+		MaxOpacity: 0.86,
 	}
 	fog, err := render3d.NewGPUFogBuffer(cx, dev, fogCfg, render3d.FogBufferOptions{
 		Label:    "nfs5.fog",
@@ -85,19 +105,21 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		return fmt.Errorf("fog buffer: %w", err)
 	}
 
-	worldMesh, err := render3d.UploadColoredMesh(cx, dev, r.coast.mesh, render3d.MeshUpload{
-		Label:    "nfs5.coast",
-		Retained: true,
-	})
+	worldMesh, err := render3d.UploadColoredMesh(cx, dev, r.coast.mesh, render3d.MeshUpload{Label: "nfs5.coast", Retained: true})
 	if err != nil {
-		return fmt.Errorf("upload coast mesh: %w", err)
+		return fmt.Errorf("upload coast: %w", err)
 	}
-	seaMesh, err := render3d.UploadColoredMesh(cx, dev, r.coast.seaMesh, render3d.MeshUpload{
-		Label:    "nfs5.sea",
-		Retained: true,
-	})
+	seaMesh, err := render3d.UploadColoredMesh(cx, dev, r.coast.seaMesh, render3d.MeshUpload{Label: "nfs5.sea", Retained: true})
 	if err != nil {
-		return fmt.Errorf("upload sea mesh: %w", err)
+		return fmt.Errorf("upload sea: %w", err)
+	}
+	skyMesh, err := render3d.UploadColoredMesh(cx, dev, r.coast.skyMesh, render3d.MeshUpload{Label: "nfs5.sky", Retained: true})
+	if err != nil {
+		return fmt.Errorf("upload sky: %w", err)
+	}
+	shadowMesh, err := render3d.UploadColoredMesh(cx, dev, buildContactShadowMesh(), render3d.MeshUpload{Label: "nfs5.shadow", Retained: true})
+	if err != nil {
+		return fmt.Errorf("upload shadow: %w", err)
 	}
 
 	var layout *gpu.BindGroupLayout
@@ -108,20 +130,21 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		}
 		return b, e
 	}
-	worldDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{
-		BaseColor: math3d.Vec3One(),
-		Roughness: 0.88,
-	})
+	worldDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{BaseColor: math3d.Vec3One(), Roughness: 0.88})
 	if err != nil {
-		return fmt.Errorf("world draw buffer: %w", err)
+		return err
 	}
-	seaDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{
-		BaseColor: math3d.Vec3One(),
-		Roughness: 0.14,
-		Metallic:  0.18,
-	})
+	seaDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{BaseColor: math3d.Vec3One(), Roughness: 0.14, Metallic: 0.2})
 	if err != nil {
-		return fmt.Errorf("sea draw buffer: %w", err)
+		return err
+	}
+	skyDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{BaseColor: math3d.Vec3One(), Roughness: 1.0, Emissive: math3d.Vec3{X: 0.15, Y: 0.18, Z: 0.2}})
+	if err != nil {
+		return err
+	}
+	shadowDraw, err := mkDraw(math3d.Mat4Identity(), render3d.PBRMaterial{BaseColor: math3d.Vec3One(), Roughness: 1.0})
+	if err != nil {
+		return err
 	}
 
 	carMeshes := make([]*render3d.GPUMesh, len(r.carParts))
@@ -137,7 +160,7 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		carMeshes[i] = gm
 		db, e := mkDraw(part.local, part.material)
 		if e != nil {
-			return fmt.Errorf("r32 draw buffer %d: %w", i, e)
+			return e
 		}
 		carDraws[i] = db
 	}
@@ -149,7 +172,15 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		VertexColors: true,
 	})
 	if err != nil {
-		return fmt.Errorf("world pipeline: %w", err)
+		return err
+	}
+	skyPipe, err := render3d.NewLitPBRPipelineWithOptions(cx, dev, cam.Layout(), lights.Layout(), layout, render3d.LitPBRPipelineOptions{
+		Label:        "nfs5.sky",
+		DepthFormat:  gpu.FormatDepth24Plus,
+		VertexColors: true,
+	})
+	if err != nil {
+		return err
 	}
 	carPipe, err := render3d.NewLitPBRPipelineWithOptions(cx, dev, cam.Layout(), lights.Layout(), layout, render3d.LitPBRPipelineOptions{
 		Label:       "nfs5.r32",
@@ -157,18 +188,28 @@ func (r *renderer) setup(cx *core.Scope, dev *gpu.Device) error {
 		FogLayout:   fog.Layout(),
 	})
 	if err != nil {
-		return fmt.Errorf("car pipeline: %w", err)
+		return err
 	}
 
 	r.cam, r.lights, r.fog, r.layout = cam, lights, fog, layout
-	r.worldPipe, r.carPipe = worldPipe, carPipe
-	r.worldMesh, r.seaMesh = worldMesh, seaMesh
-	r.worldDraw, r.seaDraw = worldDraw, seaDraw
+	r.worldPipe, r.skyPipe, r.carPipe = worldPipe, skyPipe, carPipe
+	r.worldMesh, r.seaMesh, r.skyMesh, r.shadowMesh = worldMesh, seaMesh, skyMesh, shadowMesh
+	r.worldDraw, r.seaDraw, r.skyDraw, r.shadowDraw = worldDraw, seaDraw, skyDraw, shadowDraw
 	r.carMeshes, r.carDraws = carMeshes, carDraws
 	return nil
 }
 
-func (r *renderer) draw(frame *gpu.Frame, ds *driveSession, cam scene3d.Camera, alpha float32) {
+type renderCarState struct {
+	pos       math3d.Vec3
+	rot       math3d.Quat
+	wheelRoll float32
+	steer     float32
+	braking   bool
+	inside    bool
+	showCar   bool
+}
+
+func (r *renderer) draw(frame *gpu.Frame, cs renderCarState, cam scene3d.Camera) {
 	if !r.ready() {
 		return
 	}
@@ -178,20 +219,30 @@ func (r *renderer) draw(frame *gpu.Frame, ds *driveSession, cam scene3d.Camera, 
 	}
 	r.cam.WriteCamera(&cam)
 
-	pos, rot := ds.pose(alpha)
-	// Align GLB base to sit cleanly on the ground contact below the chassis center.
-	chassis := math3d.TRS(pos.Add(math3d.Vec3{Y: -0.44}), rot, math3d.Vec3One())
-
 	pass := frame.BeginRenderPass(gpu.RenderPassDesc{Label: "nfs5.forward"})
 	pass.ClearColor(core.RGB(skyHex))
 	pass.ClearDepth(1)
 
-	// 1. Batched vertex-colored Côte d’Azur terrain, road, trees, village, ship & sea.
+	// 1. Sunlit Mediterranean sky dome centered at camera position.
+	pass.SetPipeline(r.skyPipe)
+	pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
+	r.lights.Bind(pass)
+	if r.skyMesh.Valid() && r.skyDraw.Valid() {
+		skyMat := math3d.Translate(cam.Pos)
+		r.skyDraw.Write(dev, render3d.NewPBRDrawUniform(skyMat, render3d.PBRMaterial{
+			BaseColor: math3d.Vec3One(),
+			Roughness: 1.0,
+			Emissive:  math3d.Vec3{X: 0.32, Y: 0.38, Z: 0.44},
+		}))
+		pass.SetBindGroup(render3d.PBRDrawGroup, r.skyDraw.BindGroup())
+		r.skyMesh.Draw(pass)
+	}
+
+	// 2. Côte d’Azur terrain, road, painterly trees, meadows, village, ship & sea.
 	pass.SetPipeline(r.worldPipe)
 	pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
 	r.lights.Bind(pass)
 	r.fog.Bind(pass)
-
 	if r.worldMesh.Valid() && r.worldDraw.Valid() {
 		pass.SetBindGroup(render3d.PBRDrawGroup, r.worldDraw.BindGroup())
 		r.worldMesh.Draw(pass)
@@ -201,19 +252,46 @@ func (r *renderer) draw(frame *gpu.Frame, ds *driveSession, cam scene3d.Camera, 
 		r.seaMesh.Draw(pass)
 	}
 
-	// 2. Real Nissan Skyline R32 GT-R (GLB) sub-meshes.
-	pass.SetPipeline(r.carPipe)
-	pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
-	r.lights.Bind(pass)
-	r.fog.Bind(pass)
-	for i, part := range r.carParts {
-		if !r.carMeshes[i].Valid() || !r.carDraws[i].Valid() {
-			continue
+	// 3. Soft contact shadow quad + animated R32 GT-R (wheels, brake lights, cockpit glass).
+	if cs.showCar {
+		chassis := math3d.TRS(cs.pos.Add(math3d.Vec3{Y: -0.44}), cs.rot, math3d.Vec3One())
+		if !cs.inside && r.shadowMesh.Valid() && r.shadowDraw.Valid() {
+			r.shadowDraw.Write(dev, render3d.NewPBRDrawUniform(chassis, render3d.PBRMaterial{BaseColor: math3d.Vec3One(), Roughness: 1.0}))
+			pass.SetBindGroup(render3d.PBRDrawGroup, r.shadowDraw.BindGroup())
+			r.shadowMesh.Draw(pass)
 		}
-		worldMat := chassis.Mul(part.local)
-		r.carDraws[i].Write(dev, render3d.NewPBRDrawUniform(worldMat, part.material))
-		pass.SetBindGroup(render3d.PBRDrawGroup, r.carDraws[i].BindGroup())
-		r.carMeshes[i].Draw(pass)
+
+		pass.SetPipeline(r.carPipe)
+		pass.SetBindGroup(render3d.CameraGroup, r.cam.BindGroup())
+		r.lights.Bind(pass)
+		r.fog.Bind(pass)
+		for i, part := range r.carParts {
+			if !r.carMeshes[i].Valid() || !r.carDraws[i].Valid() {
+				continue
+			}
+			if part.isGlass && cs.inside {
+				continue
+			}
+			localMat := part.local
+			if part.isWheel {
+				spin := math3d.QuatFromAxisAngle(math3d.Vec3{X: 1}, -cs.wheelRoll)
+				if part.isFront {
+					steerQ := math3d.QuatFromAxisAngle(math3d.Vec3Up(), -cs.steer*0.42)
+					spin = steerQ.Mul(spin)
+				}
+				toOrigin := math3d.Translate(part.wheelCtr.Scale(-1))
+				back := math3d.Translate(part.wheelCtr)
+				localMat = back.Mul(math3d.TRS(math3d.Vec3{}, spin, math3d.Vec3One())).Mul(toOrigin).Mul(part.local)
+			}
+			mat := part.baseMat
+			if part.isBrake && cs.braking {
+				mat = part.brakeMat
+			}
+			worldMat := chassis.Mul(localMat)
+			r.carDraws[i].Write(dev, render3d.NewPBRDrawUniform(worldMat, mat))
+			pass.SetBindGroup(render3d.PBRDrawGroup, r.carDraws[i].BindGroup())
+			r.carMeshes[i].Draw(pass)
+		}
 	}
 
 	pass.End()

@@ -63,12 +63,22 @@ input:
       bindings:
         - kind: keyCode
           code: KeyB
+    - name: replay
+      bindings:
+        - kind: keyCode
+          code: KeyP
+    - name: tour
+      bindings:
+        - kind: keyCode
+          code: KeyT
+    - name: mute
+      bindings:
+        - kind: keyCode
+          code: KeyM
     - name: pause
       bindings:
         - kind: key
           key: escape
-        - kind: key
-          key: p
         - kind: gamepadButton
           button: start
   axes:

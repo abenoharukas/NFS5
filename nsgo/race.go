@@ -15,9 +15,8 @@ import (
 var r32ConfigYAML []byte
 
 const (
-	stepRate      = 60
-	stepDur       = time.Second / stepRate
-	ghostInterval = 3
+	stepRate = 60
+	stepDur  = time.Second / stepRate
 )
 
 const (
@@ -27,20 +26,27 @@ const (
 
 // driveSession runs the Côte d’Azur simulation with vehicle3d physics on physics3d.World.
 type driveSession struct {
-	coast    *coastWorld
-	cfg      vehicle3d.Config
-	world    *physics3d.World
-	car      *vehicle3d.Vehicle
-	prevPos  physics3d.Vec3
-	prevRot  physics3d.Quat
-	steps    int
-	finished bool
-	finishT  float64
-	bestT    float64
-	station  float64
-	autopilot bool
-	ghostRec vehicle3d.GhostRecorder
-	lastGhost *vehicle3d.Ghost
+	coast      *coastWorld
+	cfg        vehicle3d.Config
+	world      *physics3d.World
+	car        *vehicle3d.Vehicle
+	prevPos    physics3d.Vec3
+	prevRot    physics3d.Quat
+	steps      int
+	finished   bool
+	finishT    float64
+	bestT      float64
+	station    float64
+	autopilot  bool
+	braking    bool
+	contact    bool
+	wheelRoll  float64
+	steerAngle float64
+	rpm        float64
+	load       float64
+	speedLimit []float64
+	rec        *replayRecorder
+	lastTape   *replayTape
 }
 
 func toPhys(v math3d.Vec3) physics3d.Vec3 {
@@ -59,6 +65,31 @@ func fromPhysQuat(q physics3d.Quat) math3d.Quat {
 	return math3d.Quat{X: q.X, Y: q.Y, Z: q.Z, W: q.W}
 }
 
+// buildAutopilotSpeedLimit mirrors pilot.mjs: limits lateral acceleration and
+// propagates braking distances backwards along the full 8.98 km route.
+func buildAutopilotSpeedLimit() []float64 {
+	n := int(routeEnd-routeStart) + 1
+	limit := make([]float64, n)
+	for i := n - 1; i >= 0; i-- {
+		s := routeStart + float64(i)
+		curv := routeCurvature(s)
+		if curv < 1e-5 {
+			curv = 1e-5
+		}
+		village := smoothstep(160, 310, s) - smoothstep(540, 690, s)
+		vmax := 44.0 - village*24.0
+		l := math.Min(vmax, math.Sqrt(7.2/curv))
+		if i+1 < n {
+			brakeReach := math.Sqrt(limit[i+1]*limit[i+1] + 9.5)
+			if brakeReach < l {
+				l = brakeReach
+			}
+		}
+		limit[i] = l
+	}
+	return limit
+}
+
 func newDriveSession(coast *coastWorld) (*driveSession, error) {
 	cfg, err := vehicle3d.ParseConfig(r32ConfigYAML)
 	if err != nil {
@@ -69,7 +100,6 @@ func newDriveSession(coast *coastWorld) (*driveSession, error) {
 	coast.collider.Layer = layerGround
 	w.AddTriMesh(coast.collider)
 
-	// Safety sea floor below y = 0 so a car falling off never enters NaN space.
 	floor := w.AddBody(physics3d.NewStaticBody(
 		physics3d.BoxShape(physics3d.Box{HalfExtents: physics3d.Vec3{X: 3000, Y: 1, Z: 6000}}),
 		physics3d.Vec3{Y: -12},
@@ -86,22 +116,54 @@ func newDriveSession(coast *coastWorld) (*driveSession, error) {
 	car.Body.Layer = layerCar
 	car.Body.Mask = layerGround
 
-	return &driveSession{
-		coast:    coast,
-		cfg:      cfg,
-		world:    w,
-		car:      car,
-		prevPos:  car.Body.Pos,
-		prevRot:  car.Body.Rot,
-		station:  startS,
-		ghostRec: vehicle3d.GhostRecorder{Interval: ghostInterval},
-	}, nil
+	ds := &driveSession{
+		coast:      coast,
+		cfg:        cfg,
+		world:      w,
+		car:        car,
+		prevPos:    car.Body.Pos,
+		prevRot:    car.Body.Rot,
+		station:    startS,
+		rpm:        950,
+		speedLimit: buildAutopilotSpeedLimit(),
+	}
+	ds.rec = newReplayRecorder(ds.snapshot())
+	return ds, nil
 }
 
 func spawnTransform(s float64) (math3d.Vec3, math3d.Quat) {
 	p := routePos(s).Add(math3d.Vec3{Y: 0.9})
 	q := yawQuat(routeTangent(s))
 	return p, q
+}
+
+func (ds *driveSession) snapshot() replayFrame {
+	return replayFrame{
+		Time:       float64(ds.steps) / stepRate,
+		S:          ds.station,
+		Offset:     float64(ds.car.Body.Pos.X) - routeX(ds.station),
+		Speed:      float64(ds.speedMS()),
+		Steer:      ds.steerAngle,
+		RPM:        ds.rpm,
+		Load:       ds.load,
+		WheelRoll:  ds.wheelRoll,
+		Gear:       ds.gearLabel(),
+		Brake:      ds.braking,
+		Contact:    ds.contact,
+		FinishTime: ds.finishT,
+		HasFinish:  ds.finished,
+		Pos:        fromPhys(ds.car.Body.Pos),
+		Rot:        fromPhysQuat(ds.car.Body.Rot),
+	}
+}
+
+func (ds *driveSession) reviewReplay() *replayTape {
+	if ds.rec == nil {
+		return nil
+	}
+	t := ds.rec.review(ds.snapshot())
+	ds.lastTape = t
+	return t
 }
 
 func (ds *driveSession) jumpTo(s float64) {
@@ -119,16 +181,30 @@ func (ds *driveSession) jumpTo(s float64) {
 	ds.prevPos = ds.car.Body.Pos
 	ds.prevRot = ds.car.Body.Rot
 	ds.station = s
+	ds.wheelRoll = 0
+	ds.steerAngle = 0
+	ds.rpm = 950
+	ds.load = 0
+	ds.braking = false
+	ds.contact = false
 	if s <= routeStart+12 {
 		ds.steps = 0
 		ds.finished = false
 		ds.finishT = 0
-		ds.ghostRec.Reset()
+		ds.rec = newReplayRecorder(ds.snapshot())
+	} else {
+		ds.rec = newReplayRecorder(ds.snapshot())
 	}
 }
 
 func (ds *driveSession) respawnOnRoad() {
-	ds.jumpTo(ds.station)
+	p, q := spawnTransform(ds.station)
+	ds.car.Body.Pos = toPhys(p)
+	ds.car.Body.Rot = toPhysQuat(q)
+	ds.car.Body.Vel = physics3d.Vec3{}
+	ds.car.Body.AngVel = physics3d.Vec3{}
+	ds.prevPos = ds.car.Body.Pos
+	ds.prevRot = ds.car.Body.Rot
 }
 
 func (ds *driveSession) restart() {
@@ -151,7 +227,6 @@ func (ds *driveSession) speedKMH() float32 {
 }
 
 func (ds *driveSession) gearLabel() string {
-	// Estimate 5-speed automatic gear label from speed and reverse velocity.
 	fwd := fromPhysQuat(ds.car.Body.Rot).RotateVec3(math3d.Vec3{Z: -1})
 	signed := fromPhys(ds.car.Body.Vel).Dot(fwd)
 	if signed < -0.5 {
@@ -174,7 +249,8 @@ func (ds *driveSession) gearLabel() string {
 
 func (ds *driveSession) autopilotInput() vehicle3d.Input {
 	pos := fromPhys(ds.car.Body.Pos)
-	lookS := ds.station + 22.0 + float64(ds.speedMS())*0.35
+	spd := float64(ds.speedMS())
+	lookS := ds.station + 20.0 + spd*0.34
 	if lookS > routeEnd-10 {
 		lookS = routeEnd - 10
 	}
@@ -191,29 +267,23 @@ func (ds *driveSession) autopilotInput() vehicle3d.Input {
 	right = right.Norm()
 	dir := toTarget.Norm()
 
-	// Positive steer turns right (+X) in vehicle3d controls.
 	cross := dir.Dot(right)
-	steer := float32(math.Max(-1, math.Min(1, float64(cross)*2.4)))
+	steer := float32(math.Max(-1, math.Min(1, float64(cross)*2.5)))
 
-	// Slow down smoothly for upcoming bends and finish line.
-	curv := math.Max(routeCurvature(ds.station+25), routeCurvature(ds.station+55))
-	targetSpeed := 34.0
-	if curv > 0.008 {
-		targetSpeed = 23.0
+	idx := int(math.Floor(math.Min(routeEnd, ds.station+spd*0.32) - routeStart))
+	if idx < 0 {
+		idx = 0
 	}
-	if curv > 0.016 {
-		targetSpeed = 16.0
+	if idx >= len(ds.speedLimit) {
+		idx = len(ds.speedLimit) - 1
 	}
-	if ds.station > routeEnd-90 {
+	targetSpeed := ds.speedLimit[idx]
+	if ds.finished || ds.station > routeEnd-85 {
 		targetSpeed = 0
 	}
-	spd := float64(ds.speedMS())
-	var throttle, brake float32
-	if spd < targetSpeed-1.0 {
-		throttle = 0.92
-	} else if spd > targetSpeed+2.5 {
-		brake = 0.65
-	}
+	err := targetSpeed - spd
+	throttle := float32(math.Max(0, math.Min(1, 0.24+err*0.48)))
+	brake := float32(math.Max(0, math.Min(1, (-err-0.55)*0.36)))
 	if fwd.Dot(dir) < 0 {
 		throttle = 0.35
 	}
@@ -228,7 +298,7 @@ func (ds *driveSession) step(in vehicle3d.Input) {
 	ds.prevPos = ds.car.Body.Pos
 	ds.prevRot = ds.car.Body.Rot
 
-	if ds.autopilot {
+	if ds.autopilot || ds.finished {
 		in = ds.autopilotInput()
 	}
 
@@ -236,7 +306,6 @@ func (ds *driveSession) step(in vehicle3d.Input) {
 	ds.car.Step(ds.world, stepDur)
 	ds.world.Step(stepDur)
 
-	// Track longitudinal station directly from world Z (-s).
 	s := float64(-ds.car.Body.Pos.Z)
 	if s < routeStart {
 		s = routeStart
@@ -246,7 +315,37 @@ func (ds *driveSession) step(in vehicle3d.Input) {
 	}
 	ds.station = s
 
-	// Gentle recovery if flipped or plunged far below the road height.
+	// Roadside curb/barrier soft scrape telemetry.
+	off := math.Abs(float64(ds.car.Body.Pos.X) - routeX(s))
+	ds.contact = off > 4.95 && ds.speedMS() > 3
+
+	// Update visual wheel spin, steering, brake state, RPM, and engine load.
+	dt := stepDur.Seconds()
+	spd := float64(ds.speedMS())
+	ds.wheelRoll += spd * dt / 0.33
+	ds.steerAngle += (float64(in.Steer) - ds.steerAngle) * 0.2
+	ds.braking = in.Brake > 0.08
+
+	kmh := spd * 3.6
+	var gearMax float64 = 46
+	switch ds.gearLabel() {
+	case "D2":
+		gearMax = 88
+	case "D3":
+		gearMax = 132
+	case "D4":
+		gearMax = 176
+	case "D5":
+		gearMax = 228
+	}
+	targetRPM := 950.0 + (kmh/gearMax)*6400.0 + float64(in.Throttle)*650.0
+	if targetRPM > 7900 {
+		targetRPM = 7900
+	}
+	ds.rpm += (targetRPM - ds.rpm) * 0.14
+	ds.load += (float64(in.Throttle) - ds.load) * 0.16
+
+	// Auto-recovery if flipped or off the cliff.
 	up := fromPhysQuat(ds.car.Body.Rot).RotateVec3(math3d.Vec3Up())
 	roadH := routeY(s)
 	if up.Y < 0.2 || float64(ds.car.Body.Pos.Y) < roadH-8.0 {
@@ -255,7 +354,7 @@ func (ds *driveSession) step(in vehicle3d.Input) {
 	}
 
 	ds.steps++
-	ds.ghostRec.Record(ds.car.Body.Pos, ds.car.Body.Rot)
+	ds.rec.capture(ds.snapshot())
 
 	if !ds.finished && ds.station >= routeEnd-25 {
 		ds.finished = true
@@ -263,7 +362,5 @@ func (ds *driveSession) step(in vehicle3d.Input) {
 		if ds.bestT == 0 || ds.finishT < ds.bestT {
 			ds.bestT = ds.finishT
 		}
-		ds.ghostRec.Finish(ds.car.Body.Pos, ds.car.Body.Rot)
-		ds.lastGhost = ds.ghostRec.Ghost(stepRate, ds.steps)
 	}
 }

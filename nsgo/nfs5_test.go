@@ -59,3 +59,43 @@ func TestVehicle3DAutopilotAndStops(t *testing.T) {
 		}
 	}
 }
+
+func TestReplayDirectorAndEngineAudio(t *testing.T) {
+	coast := buildCoast()
+	ds, err := newDriveSession(coast)
+	if err != nil {
+		t.Fatalf("newDriveSession failed: %v", err)
+	}
+	ds.autopilot = true
+	for range 600 {
+		ds.step(ds.autopilotInput())
+	}
+	tape := ds.reviewReplay()
+	if tape == nil || tape.Duration < 9.0 {
+		t.Fatalf("expected >=9s replay tape, got %+v", tape)
+	}
+	if len(tape.Shots) == 0 {
+		t.Fatal("expected non-empty director cut list")
+	}
+	mid := tape.sample(tape.Duration * 0.5)
+	if mid.RPM <= 0 || math.IsNaN(mid.Speed) {
+		t.Fatalf("invalid interpolated replay frame: %+v", mid)
+	}
+	t.Logf("Replay tape: %.1fs, %d frames, %d director shots, mid speed=%.1f km/h rpm=%.0f",
+		tape.Duration, len(tape.Frames), len(tape.Shots), mid.Speed*3.6, mid.RPM)
+
+	loop := bakeCombustionLoop(engineSampleRate)
+	if len(loop) == 0 {
+		t.Fatal("expected non-empty 6-cylinder combustion buffer")
+	}
+	var peak float32
+	for _, s := range loop {
+		if a := float32(math.Abs(float64(s))); a > peak {
+			peak = a
+		}
+	}
+	if peak < 0.05 {
+		t.Fatalf("combustion loop too quiet: peak=%f", peak)
+	}
+	t.Logf("Engine audio loop: %d samples, peak=%.3f", len(loop), peak)
+}
