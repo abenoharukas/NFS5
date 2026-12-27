@@ -1,7 +1,7 @@
 {
-  "name": "cote-dazur",
+  "name": "nfs5",
   "version": "1.0.0",
-  "description": "Procedural Three.js coastal driving time trial and tour featuring a Nissan Skyline R32 GT-R.",
+  "description": "NFS5-inspired procedural Three.js driving scenes, starting with Côte d’Azur and a Nissan Skyline R32 GT-R.",
   "private": true,
   "type": "module",
   "scripts": {

@@ -1,4 +1,18 @@
-# Côte d’Azur · 蔚蓝海岸
+# NFS5
+
+受《极品飞车：保时捷之旅》（NFS5）启发的程序化 Three.js 驾驶场景合集。当前包含首个场景 **Côte d’Azur · 蔚蓝海岸**（8.98 km 海岸计时赛 + 自动观赛 / 精彩回放 + 自动游览），后续将继续添加更多场景。
+
+## 截图预览
+
+| 松林小径（R32 起点） | 货轮海湾 |
+| :---: | :---: |
+| ![松林小径 R32 起点](./screenshots/r32-start.png) | ![货轮海湾](./screenshots/tour-cargo-ship.png) |
+
+| 渔村码头 | 红岩海岸 |
+| :---: | :---: |
+| ![渔村码头](./screenshots/tour-village.png) | ![红岩海岸](./screenshots/tour-red-cliffs.png) |
+
+## 当前场景：Côte d’Azur · 蔚蓝海岸
 
 [场景架构、树冠着色与美术参考](./ARCH.md)
 
