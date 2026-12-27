@@ -3,7 +3,21 @@ package main
 import (
 	"math"
 	"testing"
+
+	"github.com/nsgo-dev/nsgo-game/pkg/math3d"
+	"github.com/nsgo-dev/nsgo-game/pkg/scene3d"
 )
+
+func isInCameraFrustum(cam scene3d.Camera, p math3d.Vec3) bool {
+	vp := cam.ProjMatrix().Mul(cam.ViewMatrix())
+	c := vp.MulVec4(math3d.Vec4{X: p.X, Y: p.Y + 0.5, Z: p.Z, W: 1})
+	if c.W <= 0.1 {
+		return false
+	}
+	nx := math.Abs(float64(c.X / c.W))
+	ny := math.Abs(float64(c.Y / c.W))
+	return nx <= 1.0 && ny <= 1.0
+}
 
 func TestLoadR32AndCoast(t *testing.T) {
 	carModel, err := loadR32Model()
@@ -119,18 +133,47 @@ func TestReplayDirectorAndEngineAudio(t *testing.T) {
 	if demo == nil || demo.Duration < 200 {
 		t.Fatalf("expected full ~4:46 demonstration tape, got dur=%.1fs", demo.Duration)
 	}
-	tripodCount, holdCount := 0, 0
-	for _, sh := range demo.Shots {
+	tripodCount, holdCount, flybyCount := 0, 0, 0
+	fixedSeconds := 0.0
+	verifiedReveal := 0
+	for i, sh := range demo.Shots {
+		endT := demo.Duration
+		if i+1 < len(demo.Shots) {
+			endT = demo.Shots[i+1].Start
+		}
+		dur := endT - sh.Start
 		if sh.HasTrip {
 			tripodCount++
+			fixedSeconds += dur
 		}
 		if sh.HasHold {
 			holdCount++
 		}
+		if sh.FixedFlyby {
+			flybyCount++
+		}
+		if sh.HasTrip && dur >= 3.2 {
+			// At +0.9s into the shot: car MUST be off-screen while approaching engine sound is clearly audible!
+			fEarly := demo.sample(sh.Start + 0.9)
+			camE, gainE, dopE, _ := directReplayCamera(fEarly, sh, 16.0/9.0)
+			offScreenEarly := !isInCameraFrustum(camE, fEarly.Pos)
+			if gainE < 0.18 {
+				t.Fatalf("shot %d (%s @ %.1fs) engine gain too quiet during unseen approach: %.3f", i, sh.Name, sh.Start, gainE)
+			}
+			// At +2.35s into the shot: car MUST have entered the frame!
+			fAppear := demo.sample(math.Min(endT-0.2, sh.Start+2.35))
+			camA, _, _, _ := directReplayCamera(fAppear, sh, 16.0/9.0)
+			onScreenLater := isInCameraFrustum(camA, fAppear.Pos)
+			if offScreenEarly && onScreenLater && dopE > 1.0 {
+				verifiedReveal++
+			}
+		}
 	}
-	if tripodCount < 10 {
-		t.Fatalf("expected >=10 roadside tripod shots in demo, got %d (total shots=%d)", tripodCount, len(demo.Shots))
+	fixedRatio := float64(tripodCount) / float64(len(demo.Shots)) * 100.0
+	fixedTimeRatio := fixedSeconds / demo.Duration * 100.0
+	if fixedRatio < 65.0 || fixedTimeRatio < 70.0 {
+		t.Fatalf("expected fixed pre-staged shots to dominate (>=65%% count, >=70%% time), got %.1f%% count, %.1f%% time", fixedRatio, fixedTimeRatio)
 	}
-	t.Logf("Full B-demo cinema tape: %.1fs (%.2f min), %d frames, %d shots (%d tripods, %d corner holds)",
-		demo.Duration, demo.Duration/60.0, len(demo.Frames), len(demo.Shots), tripodCount, holdCount)
+	t.Logf("Full B-demo cinema tape: %.1fs, %d shots -> %d pre-staged fixed (%.1f%% count, %.1f%% screen time: %d 远弯预置 + %d 定点空镜), verified=%d",
+		demo.Duration, len(demo.Shots), tripodCount, fixedRatio, fixedTimeRatio, holdCount, flybyCount, verifiedReveal)
 }

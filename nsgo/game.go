@@ -454,12 +454,12 @@ func (g *nfs5Game) onFrame(frame *gpu.Frame) {
 			shot = replayShot{Name: replayViewModes[g.filmView]}
 		}
 		g.shotText.Set(shot.Name)
-		cam, gain, inside := directReplayCamera(fr, shot, aspect)
+		cam, gain, doppler, inside := directReplayCamera(fr, shot, aspect)
 		fade := 1.0
 		if fr.HasStopped {
 			fade = math.Min(1.0, math.Max(0, (g.film.Duration-g.filmTime)/0.7))
 		}
-		g.audio.update(fr.RPM, fr.Load, fr.Speed, fr.Contact, inside, g.filmPlaying && !g.filmDragging, gain*fade)
+		g.audio.update(fr.RPM*doppler, fr.Load, fr.Speed, fr.Contact, inside, g.filmPlaying && !g.filmDragging, gain*fade)
 		g.renderer.draw(frame, renderCarState{
 			pos:       fr.Pos,
 			rot:       fr.Rot,

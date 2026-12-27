@@ -95,9 +95,9 @@ export async function race(scene,cam){
       cam.fov=64
       cam.updateProjectionMatrix()
     }
-    const gain=cabin?1:direct(cam,frame,shot)
+    const {gain,doppler}=cabin?{gain:1,doppler:1}:direct(cam,frame,shot)
     const fade=frame.stoppedAt==null?1:Math.min(1,(film.duration-film.time)/.7)
-    sound?.update(frame,film.playing&&!film.dragging&&!muted,cabin,gain*fade)
+    sound?.update({...frame,rpm:frame.rpm*doppler},film.playing&&!film.dragging&&!muted,cabin,gain*fade)
     $('shot').textContent=shot.name
     $('location').textContent=stops.findLast(([v])=>v<=frame.s)[1]+'　'+Math.round(frame.speed*3.6)+' km/h'
     $('now').textContent=time(film.time)
