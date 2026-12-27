@@ -3,7 +3,7 @@
 受《极品飞车：保时捷之旅》（NFS5）启发的程序化驾驶场景合集，同仓库提供两套实现：
 
 - **Web（Three.js / Vite）**：仓库根目录，完整晴天水彩树冠着色、草地、音频与自动剪辑回放。
-- **NSGo（纯 Go / `nsgo-game`）**：[`./nsgo`](./nsgo)，复用同一份 R32 GLB 模型，使用 `pkg/vehicle3d` 悬挂与传动物理、`physics3d.TriMeshCollider` 路面碰撞、`pkg/render3d` 顶点色场景 + 线性海岸雾与原生 UI。运行方式：`cd nsgo && go tool nsgo dev`。
+- **NSGo（纯 Go / `nsgo-game`）**：[`./nsgo`](./nsgo)，1:1 复刻 Web 版全部画面、功能与音效——复用同一份 R32 GLB 模型与车牌贴图，包含 `64³` 三维噪声水彩树冠与海面/积云 WGSL 着色器、GPU 实例化树林与花草、`2048×2048` 太阳方向阴影、`pkg/vehicle3d` 悬挂与传动物理、`pkg/sound` 实时六缸引擎声合成、18 机位自动剪辑影院回放与 `base.Slider` 时间轴。运行方式：`cd nsgo && go tool nsgo dev`。
 
 当前包含首个场景 **Côte d’Azur · 蔚蓝海岸**（8.98 km 海岸计时赛 + 自动观赛 / 精彩回放 + 自动游览），后续将继续添加更多场景。
 
@@ -16,6 +16,10 @@
 | 渔村码头 | 红岩海岸 |
 | :---: | :---: |
 | ![渔村码头](./screenshots/tour-village.png) | ![红岩海岸](./screenshots/tour-red-cliffs.png) |
+
+| NSGo 版 · R32 刹车灯与松林树影 | NSGo 版 · 车头特写与圆形日行灯 |
+| :---: | :---: |
+| ![NSGo R32 刹车灯](./screenshots/nsgo-r32-braking.png) | ![NSGo 车头特写](./screenshots/nsgo-r32-front.png) |
 
 ## 当前场景：Côte d’Azur · 蔚蓝海岸
 
