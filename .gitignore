@@ -1,7 +1,8 @@
-node_modules/
-dist/
 .DS_Store
 *.log
+.codegraph/
+web/node_modules/
+web/dist/
 nsgo/nsgo
 nsgo/dist/
 nsgo/.nsgo/
